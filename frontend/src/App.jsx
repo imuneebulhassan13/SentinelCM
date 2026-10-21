@@ -15,40 +15,71 @@ import './App.css'
 import Login from './login.jsx'
 
 const API_URL = 'http://127.0.0.1:8000'
-const CHART_COLORS = ['#10b981', '#f59e0b', '#ef4444', '#3b82f6', '#8b5cf6']
+
+// Exact Color Mapping for Severity Pie Chart
+const SEVERITY_COLOR_MAP = {
+  Error: '#ef4444',
+  CRITICAL: '#ef4444',
+  ERROR: '#ef4444',
+  Warning: '#f59e0b',
+  WARNING: '#f59e0b',
+  Information: '#3b82f6',
+  INFORMATION: '#3b82f6',
+  Info: '#10b981',
+}
+
+// Universal PST Formatter - Fixes Double Timezone Offset Bug
+const formatPST = (dateString) => {
+  if (!dateString) return 'N/A'
+  try {
+    let rawStr = String(dateString).trim()
+    
+    // Ensure strict UTC parsing
+    let dt
+    if (!rawStr.endsWith('Z') && !rawStr.includes('+')) {
+      dt = new Date(rawStr + 'Z')
+    } else {
+      dt = new Date(rawStr)
+    }
+
+    if (isNaN(dt.getTime())) {
+      return new Date(dateString).toLocaleString()
+    }
+
+    return dt.toLocaleString('en-PK', {
+      timeZone: 'Asia/Karachi',
+      hour12: true,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+  } catch (e) {
+    return String(dateString)
+  }
+}
 
 function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false)
   const [authChecking, setAuthChecking] = useState(true)
-  
-  // Real User Role from Database / JWT Token
   const [userRole, setUserRole] = useState('analyst')
   const [currentUser, setCurrentUser] = useState(null)
 
   const [data, setData] = useState(null)
   const [error, setError] = useState(null)
-
   const [activePage, setActivePage] = useState('dashboard')
 
   const [logs, setLogs] = useState([])
   const [logsLoading, setLogsLoading] = useState(false)
-  const [logsError, setLogsError] = useState(null)
-
   const [logSearch, setLogSearch] = useState('')
   const [logLevel, setLogLevel] = useState('all')
   const [logSource, setLogSource] = useState('all')
 
   const [alerts, setAlerts] = useState([])
-  const [alertsLoading, setAlertsLoading] = useState(false)
-  const [alertsError, setAlertsError] = useState(null)
-
   const [agents, setAgents] = useState([])
-  const [agentsLoading, setAgentsLoading] = useState(false)
-  const [agentsError, setAgentsError] = useState(null)
-
   const [baselines, setBaselines] = useState([])
-  const [baselinesLoading, setBaselinesLoading] = useState(false)
-  const [baselinesError, setBaselinesError] = useState(null)
 
   const [analytics, setAnalytics] = useState({
     total_logs: 0,
@@ -58,11 +89,8 @@ function App() {
 
   const exportToCSV = (dataList, filename = 'sentinelcm_export.csv') => {
     if (!dataList || dataList.length === 0) return
-
     const headers = Object.keys(dataList[0]).filter((key) => key !== '_id')
-    const csvRows = []
-
-    csvRows.push(headers.join(','))
+    const csvRows = [headers.join(',')]
 
     for (const row of dataList) {
       const values = headers.map((header) => {
@@ -82,36 +110,27 @@ function App() {
     document.body.removeChild(link)
   }
 
-  /*
-   * Central API helper
-   */
   const apiFetch = async (url, options = {}) => {
     const token = localStorage.getItem('token')
-
     const response = await fetch(url, {
       ...options,
       headers: {
         ...options.headers,
         Authorization: `Bearer ${token}`,
-        'x-user-role': userRole, // Sent for fallback compatibility
+        'x-user-role': userRole,
       },
     })
 
     if (response.status === 401) {
       localStorage.removeItem('token')
       setIsAuthenticated(false)
-      setData(null)
-      setError(null)
-
-      throw new Error('Session expired. Please login again.')
+      throw new Error('Session expired.')
     }
-
     return response
   }
 
   useEffect(() => {
     const token = localStorage.getItem('token')
-
     if (!token) {
       setIsAuthenticated(false)
       setAuthChecking(false)
@@ -119,257 +138,135 @@ function App() {
     }
 
     fetch(`${API_URL}/auth/me`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
+      headers: { Authorization: `Bearer ${token}` },
     })
-      .then(async (response) => {
-        if (response.status === 401) {
-          localStorage.removeItem('token')
+      .then(async (res) => {
+        if (res.ok) {
+          const userData = await res.json()
+          setCurrentUser(userData)
+          if (userData.role) setUserRole(userData.role.toLowerCase())
+          setIsAuthenticated(true)
+        } else {
           setIsAuthenticated(false)
-          return
         }
-
-        if (!response.ok) {
-          throw new Error('Authentication check failed')
-        }
-
-        const userData = await response.json()
-        setCurrentUser(userData)
-        if (userData.role) {
-          setUserRole(userData.role)
-        }
-        setIsAuthenticated(true)
       })
-      .catch(() => {
-        localStorage.removeItem('token')
-        setIsAuthenticated(false)
-      })
-      .finally(() => {
-        setAuthChecking(false)
-      })
+      .catch(() => setIsAuthenticated(false))
+      .finally(() => setAuthChecking(false))
   }, [])
 
+  // WebSocket Integration with Strict Chronological Sort
   useEffect(() => {
     if (!isAuthenticated) return
-
     const socket = new WebSocket('ws://127.0.0.1:8000/ws/events')
-
-    socket.onopen = () => {
-      console.log('[WebSocket] Connected to SentinelCM Live Stream')
-    }
 
     socket.onmessage = (event) => {
       try {
         const payload = JSON.parse(event.data)
-
         if (payload.event_type === 'NEW_LOG') {
-          const newEvent = payload.data
-          setLogs((prevLogs) => [newEvent, ...prevLogs])
-          if (['Error', 'Critical', 'High'].includes(newEvent.level)) {
-            setAlerts((prevAlerts) => [newEvent, ...prevAlerts])
-          }
+          setLogs((prev) => {
+            const updated = [payload.data, ...prev]
+            return updated.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
+          })
+        } else if (payload.event_type === 'NEW_ALERT') {
+          setAlerts((prev) => [payload.data, ...prev])
         }
       } catch (err) {
-        console.error('[WebSocket Parse Error]', err)
+        console.error(err)
       }
     }
-
-    socket.onerror = (error) => {
-      console.error('[WebSocket Error]', error)
-    }
-
-    socket.onclose = () => {
-      console.log('[WebSocket] Disconnected from Live Stream')
-    }
-
-    return () => {
-      socket.close()
-    }
+    return () => socket.close()
   }, [isAuthenticated])
 
-  const fetchDashboardData = async () => {
-    if (!isAuthenticated) return
-    setError(null)
-
-    try {
-      const [sumRes, anaRes] = await Promise.all([
+  useEffect(() => {
+    if (isAuthenticated && activePage === 'dashboard') {
+      Promise.all([
         apiFetch(`${API_URL}/dashboard/summary`),
         apiFetch(`${API_URL}/analytics/summary`),
       ])
-
-      if (sumRes.ok) {
-        const sumData = await sumRes.json()
-        setData(sumData)
-      }
-
-      if (anaRes.ok) {
-        const anaData = await anaRes.json()
-        setAnalytics(anaData)
-      }
-    } catch (err) {
-      if (err.message !== 'Session expired. Please login again.') {
-        setError(err.message)
-      }
-    }
-  }
-
-  useEffect(() => {
-    if (activePage === 'dashboard') {
-      fetchDashboardData()
+        .then(async ([sumRes, anaRes]) => {
+          if (sumRes.ok) setData(await sumRes.json())
+          if (anaRes.ok) setAnalytics(await anaRes.json())
+        })
+        .catch((err) => setError(err.message))
     }
   }, [isAuthenticated, activePage])
 
   useEffect(() => {
-    if (!isAuthenticated) return
-    if (activePage !== 'logs') return
-
+    if (!isAuthenticated || activePage !== 'logs') return
     const fetchLogs = async () => {
       setLogsLoading(true)
-      setLogsError(null)
-
       try {
         const params = new URLSearchParams()
         if (logSearch.trim()) params.append('search', logSearch.trim())
         if (logLevel !== 'all') params.append('level', logLevel)
         if (logSource !== 'all') params.append('source', logSource)
 
-        const queryString = params.toString()
-        const response = await apiFetch(`${API_URL}/logs/${queryString ? `?${queryString}` : ''}`)
-
-        if (!response.ok) throw new Error(`API Error: ${response.status}`)
-        const result = await response.json()
-        setLogs(result.logs || [])
-      } catch (err) {
-        if (err.message === 'Session expired. Please login again.') setLogsError(null)
-        else setLogsError(err.message)
+        const res = await apiFetch(`${API_URL}/logs/${params.toString() ? `?${params.toString()}` : ''}`)
+        if (res.ok) {
+          const result = await res.json()
+          const rawLogs = result.logs || result || []
+          // Ensure REST API results are always strictly sorted descending
+          const sorted = [...rawLogs].sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
+          setLogs(sorted)
+        }
+      } catch (e) {
+        console.error(e)
       } finally {
         setLogsLoading(false)
       }
     }
-
     fetchLogs()
   }, [isAuthenticated, activePage, logSearch, logLevel, logSource])
 
   useEffect(() => {
-    if (!isAuthenticated) return
-    if (activePage !== 'alerts') return
-
-    const fetchAlerts = async () => {
-      setAlertsLoading(true)
-      setAlertsError(null)
-
-      try {
-        const response = await apiFetch(`${API_URL}/alerts/`)
-        if (!response.ok) throw new Error(`API Error: ${response.status}`)
-        const result = await response.json()
-        setAlerts(result.alerts || [])
-      } catch (err) {
-        if (err.message === 'Session expired. Please login again.') setAlertsError(null)
-        else setAlertsError(err.message)
-      } finally {
-        setAlertsLoading(false)
+    if (!isAuthenticated || activePage !== 'alerts') return
+    apiFetch(`${API_URL}/alerts/`).then(async (res) => {
+      if (res.ok) {
+        const result = await res.json()
+        setAlerts(result.alerts || result || [])
       }
-    }
-
-    fetchAlerts()
+    })
   }, [isAuthenticated, activePage])
 
   useEffect(() => {
-    if (!isAuthenticated) return
-    if (activePage !== 'agents') return
-
-    const fetchAgents = async () => {
-      try {
-        const response = await apiFetch(`${API_URL}/agents/`)
-        if (!response.ok) throw new Error(`API Error: ${response.status}`)
-        const result = await response.json()
-        setAgents(result.agents || result || [])
-      } catch (err) {
-        if (err.message !== 'Session expired. Please login again.') setAgentsError(err.message)
-      } finally {
-        setAgentsLoading(false)
-      }
+    if (!isAuthenticated || activePage !== 'agents') return
+    const fetchAgents = () => {
+      apiFetch(`${API_URL}/agents/`).then(async (res) => {
+        if (res.ok) {
+          const result = await res.json()
+          setAgents(result.agents || result || [])
+        }
+      })
     }
-
-    setAgentsLoading(true)
     fetchAgents()
-    const interval = setInterval(fetchAgents, 5000)
-    return () => clearInterval(interval)
+    const timer = setInterval(fetchAgents, 4000)
+    return () => clearInterval(timer)
   }, [isAuthenticated, activePage])
 
   useEffect(() => {
-    if (!isAuthenticated) return
-    if (activePage !== 'configuration') return
-
-    const fetchBaselines = async () => {
-      try {
-        const response = await apiFetch(`${API_URL}/fim/baselines`)
-        if (!response.ok) throw new Error(`API Error: ${response.status}`)
-        const result = await response.json()
-        setBaselines(result.baselines || result || [])
-      } catch (err) {
-        if (err.message !== 'Session expired. Please login again.') setBaselinesError(err.message)
-      } finally {
-        setBaselinesLoading(false)
-      }
+    if (!isAuthenticated || activePage !== 'configuration') return
+    const fetchBaselines = () => {
+      apiFetch(`${API_URL}/fim/baselines`).then(async (res) => {
+        if (res.ok) {
+          const result = await res.json()
+          setBaselines(result.baselines || result || [])
+        }
+      })
     }
-
-    setBaselinesLoading(true)
     fetchBaselines()
-    const interval = setInterval(fetchBaselines, 3000)
-    return () => clearInterval(interval)
+    const timer = setInterval(fetchBaselines, 3000)
+    return () => clearInterval(timer)
   }, [isAuthenticated, activePage])
 
-  if (authChecking) {
-    return (
-      <div className="loading">
-        <h2>SentinelCM</h2>
-        <p>Checking session...</p>
-      </div>
-    )
-  }
-
-  if (!isAuthenticated) {
-    return (
-      <Login
-        onLogin={() => {
-          setIsAuthenticated(true)
-          setData(null)
-          setError(null)
-        }}
-      />
-    )
-  }
-
-  if (error) {
-    return (
-      <div className="error">
-        <h2>SentinelCM</h2>
-        <p>Failed to load dashboard: {error}</p>
-      </div>
-    )
-  }
-
-  if (!data && activePage === 'dashboard') {
-    return (
-      <div className="loading">
-        <h2>SentinelCM</h2>
-        <p>Loading dashboard...</p>
-      </div>
-    )
-  }
+  if (authChecking) return <div className="loading"><h2>SentinelCM</h2><p>Checking session...</p></div>
+  if (!isAuthenticated) return <Login onLogin={() => setIsAuthenticated(true)} />
 
   return (
     <div className="app-layout">
-      {/* Sidebar */}
       <aside className="sidebar">
         <div className="sidebar-brand">
           <div className="brand-icon">SC</div>
-          <div>
-            <h1>SentinelCM</h1>
-            <span>SIEM Platform</span>
-          </div>
+          <div><h1>SentinelCM</h1><span>SIEM Platform</span></div>
         </div>
 
         <nav className="sidebar-nav">
@@ -397,98 +294,75 @@ function App() {
         </nav>
 
         <div className="sidebar-footer">
-          {/* User Profile Info */}
           <div className="user-card">
             <div className="user-avatar">{userRole === 'admin' ? 'AD' : 'AN'}</div>
             <div className="user-info">
-              <strong>{currentUser?.username || (userRole === 'admin' ? 'Administrator' : 'Analyst')}</strong>
-              <span className="user-role-label" style={{ display: 'block', fontSize: '11px', color: '#94a3b8', marginTop: '2px' }}>
-                Role: {userRole.toUpperCase()}
-              </span>
+              <strong>{currentUser?.username || 'User'}</strong>
+              <span className="user-role-label">Role: {userRole.toUpperCase()}</span>
             </div>
           </div>
-
-          <button
-            className="logout-button"
-            onClick={() => {
-              localStorage.removeItem('token')
-              setIsAuthenticated(false)
-              setData(null)
-              setError(null)
-              setLogs([])
-              setAgents([])
-              setBaselines([])
-            }}
-          >
+          <button className="logout-button" onClick={() => { localStorage.removeItem('token'); setIsAuthenticated(false); }}>
             Logout
           </button>
         </div>
       </aside>
 
-      {/* Main Area */}
       <div className="main-area">
         <header className="topbar">
           <div>
-            <h2>
-              {activePage === 'dashboard' ? 'Security Overview' : activePage === 'logs' ? 'Live Logs' : activePage === 'alerts' ? 'Security Alerts' : activePage === 'agents' ? 'Monitored Agents' : activePage === 'configuration' ? 'Configuration Integrity (FIM)' : 'SentinelCM Platform'}
-            </h2>
-            <p>
-              {activePage === 'dashboard' ? 'Centralized monitoring status and system activity' : activePage === 'logs' ? 'Centralized security events collected from monitored agents' : activePage === 'alerts' ? 'Real-time threat and log event alerts' : activePage === 'agents' ? 'Real-time endpoint agent status, operating systems, and heartbeats' : activePage === 'configuration' ? 'Monitored baseline files, SHA-256 hashes, and version history' : ''}
-            </p>
+            <h2>{activePage.toUpperCase()}</h2>
+            <p>Centralized Security Information and Event Management</p>
           </div>
-          <div className="system-status">
-            <span className="status-dot"></span> System Online
-          </div>
+          <div className="system-status"><span className="status-dot"></span> System Online</div>
         </header>
 
         <main className="dashboard-main">
           {activePage === 'dashboard' && data && (
             <>
               <section className="stats-grid">
-                <div className="card"><span>Total Agents</span><strong>{data.agents.total}</strong></div>
-                <div className="card"><span>Online Agents</span><strong>{data.agents.online}</strong></div>
-                <div className="card"><span>Offline Agents</span><strong>{data.agents.offline}</strong></div>
-                <div className="card"><span>Total Logs</span><strong>{data.logs.total}</strong></div>
-                <div className="card"><span>Error Logs</span><strong>{data.logs.error}</strong></div>
-                <div className="card"><span>Warning Logs</span><strong>{data.logs.warning}</strong></div>
-                <div className="card"><span>Information Logs</span><strong>{data.logs.information}</strong></div>
+                <div className="card"><span>Total Agents</span><strong>{data.agents?.total || 0}</strong></div>
+                <div className="card"><span>Online Agents</span><strong>{data.agents?.online || 0}</strong></div>
+                <div className="card"><span>Offline Agents</span><strong>{data.agents?.offline || 0}</strong></div>
+                <div className="card"><span>Total Logs</span><strong>{data.logs?.total || 0}</strong></div>
+                <div className="card"><span>Error Logs</span><strong>{data.logs?.error || 0}</strong></div>
+                <div className="card"><span>Warning Logs</span><strong>{data.logs?.warning || 0}</strong></div>
+                <div className="card"><span>Information Logs</span><strong>{data.logs?.information || 0}</strong></div>
               </section>
 
               <div className="charts-grid">
                 <div className="panel chart-panel">
                   <h3 className="chart-title">Log Severity Distribution</h3>
                   {analytics.severity_distribution && analytics.severity_distribution.length > 0 ? (
-                    <ResponsiveContainer width="100%" height={280}>
+                    <ResponsiveContainer width="100%" height={300}>
                       <PieChart>
                         <Pie
                           data={analytics.severity_distribution}
-                          cx="50%" cy="45%" outerRadius={75} dataKey="value"
+                          cx="50%" cy="50%" outerRadius={85} dataKey="value"
                           label={({ name, percent }) => `${name} ${(percent * 100).toFixed(0)}%`}
-                          labelLine={false}
                         >
                           {analytics.severity_distribution.map((entry, index) => (
-                            <Cell key={`cell-${index}`} fill={CHART_COLORS[index % CHART_COLORS.length]} />
+                            <Cell key={`cell-${index}`} fill={SEVERITY_COLOR_MAP[entry.name] || '#3b82f6'} />
                           ))}
                         </Pie>
                         <Tooltip />
                         <Legend verticalAlign="bottom" height={36} />
                       </PieChart>
                     </ResponsiveContainer>
-                  ) : <p className="chart-empty-text">No analytics data available</p>}
+                  ) : <p className="chart-empty-text">No data available</p>}
                 </div>
 
                 <div className="panel chart-panel">
                   <h3 className="chart-title">Top Event Sources</h3>
                   {analytics.top_sources && analytics.top_sources.length > 0 ? (
-                    <ResponsiveContainer width="100%" height={280}>
-                      <BarChart data={analytics.top_sources} margin={{ top: 10, right: 10, left: -15, bottom: 0 }}>
-                        <XAxis dataKey="source" stroke="#a0aec0" tick={{ fontSize: 12 }} />
+                    <ResponsiveContainer width="100%" height={300}>
+                      <BarChart data={analytics.top_sources}>
+                        <XAxis dataKey="source" stroke="#a0aec0" />
                         <YAxis stroke="#a0aec0" allowDecimals={false} />
                         <Tooltip />
                         <Bar dataKey="events" fill="#3b82f6" radius={[4, 4, 0, 0]} barSize={40} />
                       </BarChart>
                     </ResponsiveContainer>
-                  ) : <p className="chart-empty-text">No source breakdown data available</p>}
+                  ) : <p className="chart-empty-text">No data available</p>}
                 </div>
               </div>
             </>
@@ -498,28 +372,32 @@ function App() {
             <section className="logs-page">
               <div className="page-header logs-header-flex">
                 <div><h2>Live Logs</h2><p>Centralized security events collected from monitored agents</p></div>
-                <button className="btn-export-csv" onClick={() => exportToCSV(logs, `sentinelcm_logs_${Date.now()}.csv`)}>Export CSV</button>
+                <button className="btn-export-csv" onClick={() => exportToCSV(logs)}>Export CSV</button>
               </div>
               <div className="logs-toolbar">
                 <input type="text" placeholder="Search logs..." className="logs-search" value={logSearch} onChange={(e) => setLogSearch(e.target.value)} />
                 <select className="logs-filter" value={logLevel} onChange={(e) => setLogLevel(e.target.value)}>
-                  <option value="all">All Levels</option><option value="Information">Information</option>
-                  <option value="Warning">Warning</option><option value="Error">Error</option>
+                  <option value="all">All Levels</option>
+                  <option value="Information">Information</option>
+                  <option value="Warning">Warning</option>
+                  <option value="Error">Error</option>
                 </select>
                 <select className="logs-filter" value={logSource} onChange={(e) => setLogSource(e.target.value)}>
-                  <option value="all">All Sources</option><option value="Windows">Windows</option>
-                  <option value="Linux">Linux</option><option value="Network">Network</option>
+                  <option value="all">All Sources</option>
+                  <option value="Windows">Windows</option>
+                  <option value="Linux">Linux</option>
+                  <option value="Network">Network</option>
                 </select>
               </div>
               <div className="logs-panel">
                 <div className="logs-table">
                   <div className="logs-table-header"><span>Timestamp</span><span>Level</span><span>Source</span><span>Event</span><span>Agent</span></div>
-                  {logsLoading ? <div className="logs-empty"><strong>Loading logs...</strong></div> : logs.map((log, idx) => (
+                  {logsLoading ? <div className="logs-empty"><strong>Loading...</strong></div> : logs.map((log, idx) => (
                     <div className="logs-table-row" key={log._id || idx}>
-                      <span className="log-timestamp">{new Date(log.timestamp).toLocaleString()}</span>
+                      <span className="log-timestamp">{formatPST(log.timestamp)}</span>
                       <span><strong className={`level-badge level-${(log.level || 'info').toLowerCase()}`}>{log.level}</strong></span>
                       <span className="log-source">{log.source}</span>
-                      <span className="log-event"><strong>{log.log_name}</strong><small title={log.message}>{log.message}</small></span>
+                      <span className="log-event"><strong>{log.log_name || log.source}</strong><small title={log.message}>{log.message}</small></span>
                       <span className="log-agent">{log.agent_id ? `${log.agent_id.slice(0, 8)}...` : 'N/A'}</span>
                     </div>
                   ))}
@@ -530,50 +408,22 @@ function App() {
 
           {activePage === 'alerts' && (
             <div className="content-area">
-              <div className="page-header">
-                <div><h2>Security Alerts</h2><p className="subtitle">Real-time threat and log event alerts</p></div>
-              </div>
+              <div className="page-header"><h2>Security Alerts</h2></div>
               <div className="alerts-container">
-                {alerts.map((alert, index) => {
-                  const isHigh = alert.severity === 'High'
+                {alerts.map((alert, idx) => {
+                  const isHigh = ['Error', 'Critical', 'High', 'ERROR', 'CRITICAL'].includes(alert.severity || alert.level)
                   return (
-                    <div key={alert._id || index} className={`card alert-card ${isHigh ? 'high-severity' : 'medium-severity'} ${alert.acknowledged ? 'is-resolved' : ''}`}>
+                    <div key={alert._id || idx} className={`card alert-card ${isHigh ? 'high-severity' : 'medium-severity'} ${alert.acknowledged ? 'is-resolved' : ''}`}>
                       <div className="alert-header">
                         <div className="alert-tags">
-                          <span className={`severity-tag ${isHigh ? 'high' : 'medium'}`}>{alert.severity}</span>
-                          <span className="badge">{alert.source}</span>
+                          <span className={`severity-tag ${isHigh ? 'high' : 'medium'}`}>{alert.severity || alert.level || 'Warning'}</span>
+                          <span className="badge">{alert.source || 'FIM'}</span>
                           {alert.acknowledged && <span className="status-resolved">✓ Resolved</span>}
                         </div>
-                        <span className="alert-time">{new Date(alert.timestamp).toLocaleString()}</span>
+                        <span className="alert-time">{formatPST(alert.timestamp)}</span>
                       </div>
-                      <h4 className="alert-title-text">{alert.title}</h4>
+                      <h4 className="alert-title-text">{alert.title || alert.log_name}</h4>
                       <p className="alert-msg-text">{alert.message}</p>
-                      <div className="alert-footer">
-                        <span className="agent-id-text">Agent: {alert.agent_id}</span>
-                        {!alert.acknowledged && (
-                          <button
-                            className="btn-resolve"
-                            onClick={async () => {
-                              try {
-                                const res = await apiFetch(`${API_URL}/alerts/${alert._id}/acknowledge`, { method: 'PATCH' })
-                                
-                                if (res.status === 403) {
-                                  window.alert("❌ Access Denied: Permission denied for resolving alerts.");
-                                } else if (res.ok) {
-                                  setAlerts((prev) => prev.map((a) => a._id === alert._id ? { ...a, acknowledged: true } : a))
-                                  window.alert("✅ Alert marked as resolved successfully!");
-                                } else {
-                                  window.alert("⚠️ Unable to resolve alert. Please check permissions.");
-                                }
-                              } catch (err) {
-                                window.alert("❌ Error resolving alert: " + err.message)
-                              }
-                            }}
-                          >
-                            Mark as Resolved
-                          </button>
-                        )}
-                      </div>
                     </div>
                   )
                 })}
@@ -582,25 +432,25 @@ function App() {
           )}
 
           {activePage === 'agents' && (
-             <section className="logs-page">
-              <div className="page-header"><div><h2>Monitored Agents</h2></div></div>
+            <section className="logs-page">
+              <div className="page-header"><h2>Monitored Agents</h2></div>
               <div className="logs-panel">
                 <div className="logs-table">
                   <div className="logs-table-header agents-table-grid">
                     <span>Agent ID</span><span>Hostname</span><span>IP Address</span><span>OS</span><span>Status</span><span>Last Heartbeat</span>
                   </div>
                   <div className="logs-table-body">
-                      {agents.map((ag, idx) => (
-                        <div className="logs-table-row agents-table-grid" key={ag._id || ag.agent_id || idx}>
-                          <span className="log-agent">{ag.agent_id ? `${ag.agent_id.slice(0, 8)}...` : 'N/A'}</span>
-                          <span><strong>{ag.hostname || 'Unknown'}</strong></span>
-                          <span>{ag.ip_address || ag.ip || '127.0.0.1'}</span>
-                          <span>{ag.os || 'Windows'}</span>
-                          <span><strong className={`level-badge level-${ag.status === 'online' ? 'information' : 'error'}`}>{ag.status || 'offline'}</strong></span>
-                          <span className="log-timestamp">{new Date(ag.last_heartbeat || ag.last_seen || ag.timestamp).toLocaleString()}</span>
-                        </div>
-                      ))}
-                    </div>
+                    {agents.map((ag, idx) => (
+                      <div className="logs-table-row agents-table-grid" key={ag._id || idx}>
+                        <span className="log-agent">{ag.agent_id ? `${ag.agent_id.slice(0, 8)}...` : 'N/A'}</span>
+                        <span><strong>{ag.hostname || 'Unknown'}</strong></span>
+                        <span>{ag.ip_address || '127.0.0.1'}</span>
+                        <span>{ag.os || 'Windows'}</span>
+                        <span><strong className={`level-badge level-${ag.status === 'online' ? 'information' : 'error'}`}>{ag.status || 'online'}</strong></span>
+                        <span className="log-timestamp">{formatPST(ag.last_heartbeat || ag.timestamp)}</span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
             </section>
@@ -608,63 +458,32 @@ function App() {
 
           {activePage === 'configuration' && (
             <section className="logs-page">
-              <div className="page-header"><div><h2>Configuration Integrity (FIM)</h2></div></div>
+              <div className="page-header"><h2>Configuration Integrity (FIM)</h2></div>
               <div className="logs-panel">
                 <div className="logs-table">
                   <div className="logs-table-header baselines-table-grid">
                     <span>File Path</span><span>Version</span><span>SHA-256 Hash</span><span>Status</span><span>Timestamp</span><span>Action</span>
                   </div>
                   <div className="logs-table-body">
-                      {baselines.map((base, idx) => {
-                        const isDrifted = base.drift === true || base.status === 'Drift Detected'
-                        const filePath = base.file_path || base.filename || 'config.json'
-
-                        return (
-                          <div className="logs-table-row baselines-table-grid align-center" key={base._id || idx}>
-                            <span><strong style={{ fontSize: '13px' }}>{filePath}</strong></span>
-                            <span><strong className="badge">v{base.version || '1'}</strong></span>
-                            <span className="log-agent">{base.hash ? `${base.hash.slice(0, 14)}...` : 'N/A'}</span>
-                            <span><strong className={`level-badge level-${isDrifted ? 'error' : 'information'}`}>{isDrifted ? 'Drift Detected' : 'In Sync'}</strong></span>
-                            <span className="log-timestamp">{new Date(base.updated_at || base.timestamp).toLocaleString()}</span>
-                            <span>
-                              {isDrifted ? (
-                                userRole === 'admin' ? (
-                                  <button
-                                    className="btn-resolve"
-                                    onClick={async () => {
-                                      try {
-                                        const res = await apiFetch(`${API_URL}/fim/restore`, {
-                                            method: 'POST',
-                                            headers: { 'Content-Type': 'application/json' },
-                                            body: JSON.stringify({ agent_id: base.agent_id, file_path: filePath }),
-                                          })
-                                        
-                                        if (res.status === 403) {
-                                            window.alert("❌ Access Denied: Only Admins can restore baselines.");
-                                        } else if (res.ok) {
-                                          window.alert("✅ Baseline configuration restored successfully!");
-                                          setBaselines((prev) => prev.map((b) => b._id === base._id ? { ...b, drift: false, status: 'In Sync' } : b))
-                                        }
-                                      } catch (err) {
-                                        window.alert("❌ Error: " + err.message)
-                                      }
-                                    }}
-                                  >
-                                    Restore
-                                  </button>
-                                ) : (
-                                  <span style={{ color: '#ef4444', fontSize: '11px', fontWeight: 'bold' }}>
-                                    🔒 Only Admin can restore
-                                  </span>
-                                )
-                              ) : (
-                                <span style={{ color: '#718096' }}>—</span>
-                              )}
-                            </span>
-                          </div>
-                        )
-                      })}
-                    </div>
+                    {baselines.map((base, idx) => {
+                      const isDrifted = base.drift === true || base.status === 'Drift Detected'
+                      const filePath = base.file_path || base.filename || 'config.json'
+                      return (
+                        <div className="logs-table-row baselines-table-grid align-center" key={base._id || idx}>
+                          <span><strong>{filePath}</strong></span>
+                          <span><strong className="badge">v{base.version || '1'}</strong></span>
+                          <span className="log-agent">{base.hash ? `${base.hash.slice(0, 14)}...` : 'N/A'}</span>
+                          <span><strong className={`level-badge level-${isDrifted ? 'error' : 'information'}`}>{isDrifted ? 'Drift Detected' : 'In Sync'}</strong></span>
+                          <span className="log-timestamp">{formatPST(base.updated_at || base.timestamp)}</span>
+                          <span>
+                            {isDrifted && userRole === 'admin' ? (
+                              <button className="btn-resolve" onClick={() => apiFetch(`${API_URL}/fim/restore`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ agent_id: base.agent_id, file_path: filePath }) })}>Restore</button>
+                            ) : <span>—</span>}
+                          </span>
+                        </div>
+                      )
+                    })}
+                  </div>
                 </div>
               </div>
             </section>

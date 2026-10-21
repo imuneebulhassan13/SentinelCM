@@ -28,3 +28,25 @@ build/
 # OS
 Thumbs.db
 .DS_Store
+
+# Python & Virtual Env
+.venv/
+__pycache__/
+*.pyc
+
+# Local State & Agent Runtime Configs
+agent/state/*.json
+!agent/state/.gitkeep
+agent/config.json
+agent/activate
+agent/sample_config.txt.bak
+
+# Node & Build Outputs
+node_modules/
+frontend/dist/
+frontend/build/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store

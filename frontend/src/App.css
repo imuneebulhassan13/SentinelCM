@@ -1006,3 +1006,29 @@ button {
 .btn-resolve:hover {
   background-color: #1d4ed8;
 }
+
+/* Full Width Screen Layout Expansion */
+.main-area {
+  flex: 1 !important;
+  width: calc(100% - 250px) !important;
+  min-width: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  background: #080d18 !important;
+}
+
+.dashboard-main {
+  width: 100% !important;
+  max-width: 100% !important;
+  padding: 28px 36px !important;
+  box-sizing: border-box !important;
+}
+
+.logs-panel {
+  width: 100% !important;
+  box-sizing: border-box !important;
+}
+
+.logs-table-row {
+  grid-template-columns: 180px 100px 140px minmax(0, 1fr) 110px !important;
+}

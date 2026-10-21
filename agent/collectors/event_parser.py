@@ -1,5 +1,4 @@
-from datetime import datetime
-
+from datetime import datetime, timezone
 
 EVENT_LEVELS = {
     1: "Error",
@@ -11,7 +10,7 @@ EVENT_LEVELS = {
 def parse_event(event, agent_id, log_name):
     """
     Convert a raw Windows Event Log record
-    into SentinelCM standardized log format.
+    into SentinelCM standardized log format with strict UTC timezone ISO strings.
     """
 
     event_type = getattr(event, "EventType", None)
@@ -29,19 +28,30 @@ def parse_event(event, agent_id, log_name):
 
     if message_parts:
         message = " ".join(
-            str(part) for part in message_parts
+            str(part) for part in message_parts if part
         )
     else:
         message = ""
 
-    timestamp = getattr(
+    raw_timestamp = getattr(
         event,
         "TimeGenerated",
         None
     )
 
-    if timestamp is None:
-        timestamp = datetime.now()
+    # Convert native Windows timestamp cleanly to UTC with explicit ISO 'Z' suffix
+    try:
+        if raw_timestamp and hasattr(raw_timestamp, "astimezone"):
+            dt = raw_timestamp.astimezone(timezone.utc)
+            iso_timestamp = dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        elif raw_timestamp and hasattr(raw_timestamp, "isoformat"):
+            # If pywin32 datetime has no tzinfo attached
+            dt = datetime.fromisoformat(str(raw_timestamp)).replace(tzinfo=timezone.utc)
+            iso_timestamp = dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        else:
+            iso_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    except Exception:
+        iso_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
     return {
         "agent_id": agent_id,
@@ -49,6 +59,6 @@ def parse_event(event, agent_id, log_name):
         "source": "Windows",
         "level": level,
         "log_name": log_name,
-        "message": message,
-        "timestamp": timestamp.isoformat(),
+        "message": message[:300] if message else f"{log_name} Event {event.EventID}",
+        "timestamp": iso_timestamp,
     }
