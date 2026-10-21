@@ -9,6 +9,7 @@ from collectors.event_parser import parse_event
 from collectors.fim import scan_and_send_fim
 from collectors.queue_manager import flush_queue
 from config.config_manager import config_exists, load_config, save_config
+from utils.profiler import measure_agent_footprint
 
 if config_exists():
     config = load_config()
@@ -31,6 +32,12 @@ else:
 MONITORED_DIRS = [r"C:\Windows\System32\drivers\etc"]
 
 while True:
+    # 0. Agent Resource Profiling Check (RAM & CPU Footprint)
+    try:
+        measure_agent_footprint()
+    except Exception as prof_err:
+        print(f"[Profiler Error]: {prof_err}")
+
     # 1. Flush offline buffered logs when backend restores connection
     flush_queue(post)
 

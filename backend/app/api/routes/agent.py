@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from typing import Optional
+from fastapi import APIRouter, HTTPException, Header
+from pydantic import BaseModel, Field
 import uuid
 
 from app.models.agent import get_agent_collection
@@ -9,9 +10,13 @@ router = APIRouter(prefix="/agents", tags=["Agents"])
 
 
 class RegisterAgentRequest(BaseModel):
-    hostname: str
-    ip_address: str = "127.0.0.1"
-    os: str = "Windows"
+    hostname: Optional[str] = "Windows-Host"
+    ip_address: Optional[str] = "127.0.0.1"
+    os: Optional[str] = Field(default="Windows", alias="operating_system")
+    agent_version: Optional[str] = "1.0.0"
+
+    class Config:
+        allow_population_by_field_name = True
 
 
 class HeartbeatRequest(BaseModel):
@@ -20,23 +25,31 @@ class HeartbeatRequest(BaseModel):
 
 @router.get("/")
 @router.get("")
-async def get_all_agents():
+async def get_all_agents(x_user_role: Optional[str] = Header(None)):
     """Retrieve all registered endpoint agents."""
     agents_col = get_agent_collection()
     cursor = agents_col.find({})
     agents = await cursor.to_list(length=100)
 
+    formatted_agents = []
     for ag in agents:
-        ag["_id"] = str(ag["_id"])
-        # Ensure timestamp field mapping
-        ag["last_heartbeat"] = (
-            ag.get("last_heartbeat")
-            or ag.get("last_seen")
-            or ag.get("updated_at")
-            or ag.get("timestamp")
-        )
+        formatted_agents.append({
+            "_id": str(ag.get("_id", "")),
+            "agent_id": ag.get("agent_id", "Unknown"),
+            "hostname": ag.get("hostname") or ag.get("host") or "Windows-Host",
+            "ip_address": ag.get("ip_address") or ag.get("ip") or "127.0.0.1",
+            "os": ag.get("os") or ag.get("operating_system") or "Windows",
+            "status": ag.get("status", "online"),
+            "last_heartbeat": (
+                ag.get("last_heartbeat")
+                or ag.get("last_seen")
+                or ag.get("updated_at")
+                or ag.get("timestamp")
+                or datetime.now(timezone.utc).isoformat()
+            ),
+        })
 
-    return {"agents": agents}
+    return {"agents": formatted_agents}
 
 
 @router.post("/register")
@@ -54,6 +67,8 @@ async def register_agent(payload: RegisterAgentRequest):
             {
                 "$set": {
                     "status": "online",
+                    "ip_address": payload.ip_address,
+                    "os": payload.os,
                     "last_heartbeat": now_str,
                     "last_seen": now_str,
                 }
@@ -83,11 +98,11 @@ async def register_agent(payload: RegisterAgentRequest):
 
 @router.post("/heartbeat")
 async def receive_heartbeat(payload: HeartbeatRequest):
-    """Receive heartbeat ping from agent executable."""
+    """Receive heartbeat ping from agent executable and perform upsert if needed."""
     agents_col = get_agent_collection()
     now_str = datetime.now(timezone.utc).isoformat()
 
-    await agents_col.update_one(
+    res = await agents_col.update_one(
         {"agent_id": payload.agent_id},
         {
             "$set": {
@@ -97,6 +112,20 @@ async def receive_heartbeat(payload: HeartbeatRequest):
             }
         },
     )
+
+    # Upsert logic: If agent not found in database, insert it automatically
+    if res.matched_count == 0:
+        await agents_col.insert_one({
+            "agent_id": payload.agent_id,
+            "hostname": "Windows-Host",
+            "ip_address": "127.0.0.1",
+            "os": "Windows",
+            "status": "online",
+            "registered_at": now_str,
+            "last_heartbeat": now_str,
+            "last_seen": now_str,
+        })
+
     return {"message": "Heartbeat received", "timestamp": now_str}
 
 
