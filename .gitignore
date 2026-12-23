@@ -1,77 +1,51 @@
-# Python
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-
-# Virtual Environment
-.venv/
-venv/
-
-# Environment Variables
-.env
-
-# Logs
-logs/
-*.log
-
-# VS Code
-.vscode/
-
-# Node
-node_modules/
-
-# Build
-dist/
-build/
-
-# OS
-Thumbs.db
-.DS_Store
-
-# Python & Virtual Env
-.venv/
-__pycache__/
-*.pyc
-
-# Local State & Agent Runtime Configs
-agent/state/*.json
-!agent/state/.gitkeep
-agent/config.json
-agent/activate
-agent/sample_config.txt.bak
-
-# Node & Build Outputs
-node_modules/
-frontend/dist/
-frontend/build/
-
-# IDE & OS
-.vscode/
-.idea/
-.DS_Store
-# Env & secrets
+# Env & secrets (templates allowed)
 .env
 *.env
+.env.*
+!.env.example
+!*.env.example
 
 # Python
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
 .venv/
 venv/
+env/
 
 # Node / Frontend
 node_modules/
 frontend/dist/
 frontend/build/
+dist/
+build/
 
-# Logs & local state
+# Logs, archives & temp backups
 *.log
 *.backup
+*.bak
+*.tmp
+archives/
+*.gz
+
+# Agent local runtime identity, server URL & state (prevent IP/UUID conflicts)
+agent/config.json
+agent/config/*.json
+agent/state.json
+agent/state/*.json
+agent/queue.json
+agent/queue/*.json
+agent/**/config.json
 agent/**/state.json
 agent/**/queue.json
-agent/**/config.json
-agent/state.json
-agent/queue.json
-agent/config.json
+agent/**/*state*.json
+agent/**/*queue*.json
+agent/**/.env
+!agent/config.example.json
+!agent/**/*.example.json
+
+# Build artifacts & OS noise
+agent/build/
+agent/dist/
+*.exe
+.DS_Store
+Thumbs.db
