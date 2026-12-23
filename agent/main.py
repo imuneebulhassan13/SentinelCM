@@ -1,21 +1,31 @@
 import time
-from config.config import AGENT_VERSION, HEARTBEAT_INTERVAL
-from system_info import get_system_information
-from core.register import register_agent
-from core.heartbeat import send_heartbeat
-from core.api import post
+
 from collectors.channels import WINDOWS_CHANNELS
 from collectors.event_parser import parse_event
 from collectors.fim import scan_and_send_fim
 from collectors.queue_manager import flush_queue
+from collectors.windows_events import read_events
+from config.config import AGENT_VERSION
 from config.config_manager import config_exists, load_config, save_config
+from core.api import post
+from core.heartbeat import send_heartbeat
+from core.register import register_agent
+from system_info import get_system_information
 from utils.profiler import measure_agent_footprint
 
-if config_exists():
-    config = load_config()
-    agent_id = config["agent_id"]
-    print(f"Existing Agent: {agent_id}")
-else:
+MONITORED_DIRS = [r"C:\Windows\System32\drivers\etc"]
+POLL_INTERVAL = 10
+RETRY_INTERVAL = 5
+
+
+def is_valid_agent_id(value):
+    if not value:
+        return False
+    cleaned = str(value).strip()
+    return bool(cleaned) and cleaned.upper() not in {"UNREGISTERED", "UNKNOWN"}
+
+
+def build_register_payload(existing_id=None):
     system = get_system_information()
     payload = {
         "hostname": system["hostname"],
@@ -23,41 +33,93 @@ else:
         "operating_system": system["operating_system"],
         "agent_version": AGENT_VERSION,
     }
-    response = register_agent(payload)
-    agent_id = response["agent_id"] if response else "UNREGISTERED"
-    if response:
-        save_config({"agent_id": agent_id})
-        print("New Agent Registered")
+    if is_valid_agent_id(existing_id):
+        payload["agent_id"] = str(existing_id).strip()
+    return payload
 
-MONITORED_DIRS = [r"C:\Windows\System32\drivers\etc"]
+
+def try_register(existing_id=None):
+    payload = build_register_payload(existing_id)
+    response = register_agent(payload)
+    if response and is_valid_agent_id(response.get("agent_id")):
+        new_id = str(response["agent_id"]).strip()
+        save_config({"agent_id": new_id})
+        print(
+            f"[Agent] Synced: {new_id} "
+            f"({payload['hostname']} | {payload['ip_address']} | {payload['operating_system']})"
+        )
+        return new_id
+    return None
+
+
+agent_id = None
+if config_exists():
+    config = load_config() or {}
+    saved_id = config.get("agent_id")
+    if is_valid_agent_id(saved_id):
+        agent_id = str(saved_id).strip()
+        print(f"Existing Agent: {agent_id}")
+
+needs_reregister = False
+synced_id = try_register(agent_id)
+if synced_id:
+    agent_id = synced_id
+elif is_valid_agent_id(agent_id):
+    needs_reregister = True
+    print("[Agent] Backend unreachable during startup sync. Using saved ID and will re-sync.")
+else:
+    print("[Agent] Registration failed at startup. Retrying until backend responds...")
 
 while True:
-    # 0. Agent Resource Profiling Check (RAM & CPU Footprint)
+    # 0. Block all heartbeats/logs until a valid UUID is registered
+    if not is_valid_agent_id(agent_id):
+        synced_id = try_register(None)
+        if synced_id:
+            agent_id = synced_id
+            needs_reregister = False
+        else:
+            print(f"[Agent] Still unregistered. Retrying in {RETRY_INTERVAL}s...")
+            time.sleep(RETRY_INTERVAL)
+            continue
+
+    # 1. Agent Resource Profiling Check (RAM & CPU Footprint)
     try:
         measure_agent_footprint()
     except Exception as prof_err:
         print(f"[Profiler Error]: {prof_err}")
 
-    # 1. Flush offline buffered logs when backend restores connection
-    flush_queue(post)
+    # 2. Re-sync with backend if previous heartbeat failed or DB record was removed
+    just_synced = False
+    if needs_reregister:
+        synced_id = try_register(agent_id)
+        if synced_id:
+            agent_id = synced_id
+            needs_reregister = False
+            just_synced = True
 
-    # 2. Agent Heartbeat Ping
-    result = send_heartbeat(agent_id)
-    if result:
-        print(result)
-    else:
-        print("[Agent] Backend unreachable. Logs will be queued locally...")
+    # 3. Heartbeat Ping (skip if we just registered/synced this cycle)
+    heartbeat_ok = just_synced
+    if not just_synced:
+        result = send_heartbeat(agent_id)
+        if result:
+            print(result)
+            heartbeat_ok = True
+        else:
+            needs_reregister = True
+            print("[Agent] Heartbeat failed (backend unreachable or agent removed). Will re-sync next cycle.")
 
-    # 3. Run File Integrity Monitoring (FIM)
+    # 4. Flush offline buffered logs only when connectivity is confirmed
+    if heartbeat_ok:
+        flush_queue(post)
+
+    # 5. Run File Integrity Monitoring (FIM)
     try:
         print("\n[FIM] Running file integrity check...")
         scan_and_send_fim(agent_id, MONITORED_DIRS)
     except Exception as e:
         print(f"[FIM Engine] FIM execution cycle issue: {e}")
 
-    # 4. Read & Stream Windows Event Logs
-    from collectors.windows_events import read_events
-
+    # 6. Read & Stream Windows Event Logs
     for channel in WINDOWS_CHANNELS:
         try:
             events = read_events(channel)
@@ -73,4 +135,4 @@ while True:
         except Exception as e:
             print(f"{channel} Error: {e}")
 
-    time.sleep(10)
+    time.sleep(POLL_INTERVAL)

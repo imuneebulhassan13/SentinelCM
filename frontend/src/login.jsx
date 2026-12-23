@@ -1,5 +1,7 @@
 import { useState } from 'react'
 
+const API_URL = `http://${window.location.hostname}:8000`
+
 function Login({ onLogin }) {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -14,20 +16,16 @@ function Login({ onLogin }) {
 
     try {
       const formData = new URLSearchParams()
-
       formData.append('username', username)
       formData.append('password', password)
 
-      const response = await fetch(
-        'http://127.0.0.1:8000/auth/login',
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-          },
-          body: formData,
-        }
-      )
+      const response = await fetch(`${API_URL}/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: formData,
+      })
 
       const result = await response.json()
 
@@ -38,7 +36,6 @@ function Login({ onLogin }) {
       }
 
       localStorage.setItem('token', result.access_token)
-
       onLogin()
     } catch (err) {
       setError(err.message)
@@ -50,7 +47,6 @@ function Login({ onLogin }) {
   return (
     <div className="login-page">
       <div className="login-card">
-
         <div className="login-brand">
           <div className="brand-icon">SC</div>
           <h1>SentinelCM</h1>
@@ -58,7 +54,6 @@ function Login({ onLogin }) {
         </div>
 
         <form onSubmit={handleLogin}>
-
           <label>Username</label>
           <input
             type="text"
@@ -77,18 +72,12 @@ function Login({ onLogin }) {
             required
           />
 
-          {error && (
-            <div className="login-error">
-              {error}
-            </div>
-          )}
+          {error && <div className="login-error">{error}</div>}
 
           <button type="submit" disabled={loading}>
             {loading ? 'Signing in...' : 'Sign In'}
           </button>
-
         </form>
-
       </div>
     </div>
   )

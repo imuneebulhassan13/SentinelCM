@@ -1,35 +1,89 @@
 from datetime import datetime, timezone
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Header
-from pydantic import BaseModel, Field
 import uuid
 
+from fastapi import APIRouter, HTTPException, Header
+from pydantic import BaseModel
+
 from app.models.agent import get_agent_collection
+from fastapi import APIRouter, Depends, HTTPException, Header
+from app.core.dependencies import get_current_user
 
 router = APIRouter(prefix="/agents", tags=["Agents"])
 
 
+def _is_valid_agent_id(value: Optional[str]) -> bool:
+    if not value:
+        return False
+    cleaned = str(value).strip()
+    return bool(cleaned) and cleaned.upper() not in {"UNREGISTERED", "UNKNOWN"}
+
+
+def _is_valid_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def _to_iso_utc(value) -> str:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat()
+    if value:
+        return str(value)
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _latest_timestamp(ag: dict) -> str:
+    candidates = []
+    for key in ("last_heartbeat", "last_seen", "updated_at", "timestamp"):
+        val = ag.get(key)
+        if not val:
+            continue
+        if isinstance(val, datetime):
+            dt = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+            candidates.append(dt)
+        elif isinstance(val, str):
+            raw = val.strip().replace(" ", "T")
+            if raw.endswith("Z"):
+                raw = raw[:-1] + "+00:00"
+            try:
+                dt = datetime.fromisoformat(raw)
+                candidates.append(dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc))
+            except ValueError:
+                continue
+    if candidates:
+        return max(candidates).isoformat()
+    return datetime.now(timezone.utc).isoformat()
+
+
 class RegisterAgentRequest(BaseModel):
+    agent_id: Optional[str] = None
     hostname: Optional[str] = "Windows-Host"
     ip_address: Optional[str] = "127.0.0.1"
-    os: Optional[str] = Field(default="Windows", alias="operating_system")
+    os: Optional[str] = None
+    operating_system: Optional[str] = None
     agent_version: Optional[str] = "1.0.0"
-
-    class Config:
-        allow_population_by_field_name = True
 
 
 class HeartbeatRequest(BaseModel):
     agent_id: str
+    hostname: Optional[str] = None
+    ip_address: Optional[str] = None
+    os: Optional[str] = None
+    operating_system: Optional[str] = None
 
 
 @router.get("/")
 @router.get("")
-async def get_all_agents(x_user_role: Optional[str] = Header(None)):
+async def get_all_agents(x_user_role: Optional[str] = Header(None),
+                         user=Depends(get_current_user)):
     """Retrieve all registered endpoint agents."""
     agents_col = get_agent_collection()
-    cursor = agents_col.find({})
-    agents = await cursor.to_list(length=100)
+    agents = await agents_col.find({}).to_list(length=100)
 
     formatted_agents = []
     for ag in agents:
@@ -39,14 +93,9 @@ async def get_all_agents(x_user_role: Optional[str] = Header(None)):
             "hostname": ag.get("hostname") or ag.get("host") or "Windows-Host",
             "ip_address": ag.get("ip_address") or ag.get("ip") or "127.0.0.1",
             "os": ag.get("os") or ag.get("operating_system") or "Windows",
-            "status": ag.get("status", "online"),
-            "last_heartbeat": (
-                ag.get("last_heartbeat")
-                or ag.get("last_seen")
-                or ag.get("updated_at")
-                or ag.get("timestamp")
-                or datetime.now(timezone.utc).isoformat()
-            ),
+            "agent_version": ag.get("agent_version", "1.0.0"),
+            "status": ag.get("status", "offline"),
+            "last_heartbeat": _latest_timestamp(ag),
         })
 
     return {"agents": formatted_agents}
@@ -54,21 +103,30 @@ async def get_all_agents(x_user_role: Optional[str] = Header(None)):
 
 @router.post("/register")
 async def register_agent(payload: RegisterAgentRequest):
-    """Register a new endpoint agent or return existing agent details."""
+    """Register a new endpoint agent or re-sync existing agent metadata."""
     agents_col = get_agent_collection()
     now_str = datetime.now(timezone.utc).isoformat()
+    os_name = payload.operating_system or payload.os or "Windows"
+    hostname = (payload.hostname or "Windows-Host").strip()
+    incoming_id = (payload.agent_id or "").strip()
 
-    # Check if agent already exists with same hostname
-    existing_agent = await agents_col.find_one({"hostname": payload.hostname})
+    existing_agent = None
+    if _is_valid_agent_id(incoming_id):
+        existing_agent = await agents_col.find_one({"agent_id": incoming_id})
+
+    if not existing_agent and hostname and hostname != "Windows-Host":
+        existing_agent = await agents_col.find_one({"hostname": hostname})
 
     if existing_agent:
         await agents_col.update_one(
             {"_id": existing_agent["_id"]},
             {
                 "$set": {
+                    "hostname": hostname,
+                    "ip_address": payload.ip_address or existing_agent.get("ip_address", "127.0.0.1"),
+                    "os": os_name,
+                    "agent_version": payload.agent_version or existing_agent.get("agent_version", "1.0.0"),
                     "status": "online",
-                    "ip_address": payload.ip_address,
-                    "os": payload.os,
                     "last_heartbeat": now_str,
                     "last_seen": now_str,
                 }
@@ -79,13 +137,14 @@ async def register_agent(payload: RegisterAgentRequest):
             "message": "Agent re-registered successfully",
         }
 
-    new_agent_id = str(uuid.uuid4())
+    new_agent_id = incoming_id if (_is_valid_agent_id(incoming_id) and _is_valid_uuid(incoming_id)) else str(uuid.uuid4())
 
     agent_doc = {
         "agent_id": new_agent_id,
-        "hostname": payload.hostname,
-        "ip_address": payload.ip_address,
-        "os": payload.os,
+        "hostname": hostname,
+        "ip_address": payload.ip_address or "127.0.0.1",
+        "os": os_name,
+        "agent_version": payload.agent_version or "1.0.0",
         "status": "online",
         "registered_at": now_str,
         "last_heartbeat": now_str,
@@ -98,39 +157,46 @@ async def register_agent(payload: RegisterAgentRequest):
 
 @router.post("/heartbeat")
 async def receive_heartbeat(payload: HeartbeatRequest):
-    """Receive heartbeat ping from agent executable and perform upsert if needed."""
+    """Receive heartbeat from a registered agent. Rejects unregistered IDs so the agent re-registers."""
+    agent_id = (payload.agent_id or "").strip()
+    if not _is_valid_agent_id(agent_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or unregistered agent_id. Register via /agents/register first.",
+        )
+
     agents_col = get_agent_collection()
     now_str = datetime.now(timezone.utc).isoformat()
 
+    update_fields = {
+        "status": "online",
+        "last_heartbeat": now_str,
+        "last_seen": now_str,
+    }
+    if payload.hostname and payload.hostname != "Windows-Host":
+        update_fields["hostname"] = payload.hostname
+    if payload.ip_address and payload.ip_address != "127.0.0.1":
+        update_fields["ip_address"] = payload.ip_address
+    os_name = payload.operating_system or payload.os
+    if os_name and os_name != "Windows":
+        update_fields["os"] = os_name
+
     res = await agents_col.update_one(
-        {"agent_id": payload.agent_id},
-        {
-            "$set": {
-                "status": "online",
-                "last_heartbeat": now_str,
-                "last_seen": now_str,
-            }
-        },
+        {"agent_id": agent_id},
+        {"$set": update_fields},
     )
 
-    # Upsert logic: If agent not found in database, insert it automatically
     if res.matched_count == 0:
-        await agents_col.insert_one({
-            "agent_id": payload.agent_id,
-            "hostname": "Windows-Host",
-            "ip_address": "127.0.0.1",
-            "os": "Windows",
-            "status": "online",
-            "registered_at": now_str,
-            "last_heartbeat": now_str,
-            "last_seen": now_str,
-        })
+        raise HTTPException(
+            status_code=404,
+            detail="Agent not found. Please re-register via /agents/register.",
+        )
 
     return {"message": "Heartbeat received", "timestamp": now_str}
 
 
 @router.get("/{agent_id}")
-async def get_agent_by_id(agent_id: str):
+async def get_agent_by_id(agent_id: str , user=Depends(get_current_user)):
     """Get details for a specific agent by UUID."""
     agents_col = get_agent_collection()
     agent = await agents_col.find_one({"agent_id": agent_id})
@@ -139,7 +205,7 @@ async def get_agent_by_id(agent_id: str):
         raise HTTPException(status_code=404, detail="Agent not found")
 
     agent["_id"] = str(agent["_id"])
-    agent["last_heartbeat"] = (
+    agent["last_heartbeat"] = _to_iso_utc(
         agent.get("last_heartbeat")
         or agent.get("last_seen")
         or agent.get("updated_at")

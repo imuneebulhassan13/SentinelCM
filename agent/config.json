@@ -1,3 +1,5 @@
 {
-    "agent_id": "8f2b4964-c7a3-42c2-acf2-81591bdfa009"
+    "server_url": "http://127.0.0.1:8000",
+    "agent_id": "8f2b4964-c7a3-42c2-acf2-81591bdfa009",
+    "hostname": "DESKTOP-JTK0FJP"
 }

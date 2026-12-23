@@ -1,11 +1,16 @@
+import base64
 import hashlib
 import os
+import stat
 from datetime import datetime, timezone
 from core.api import post
-from collectors.queue_manager import add_to_queue
 
 BASELINE_CACHE = {}
 ALERTED_DRIFTS = set()
+MAX_CONTENT_BACKUP_BYTES = 256 * 1024  # 256 KB max
+IGNORED_DIRS = {"__pycache__", ".git", ".venv", "venv", "node_modules"}
+IGNORED_EXTS = {".pyc", ".pyo", ".tmp"}
+IGNORED_FILES = {"hosts.ics"}  # Windows auto-modifies hosts.ics dynamically
 
 
 def calculate_sha256(file_path):
@@ -20,23 +25,26 @@ def calculate_sha256(file_path):
         return None
 
 
-def read_file_content(file_path):
+def read_file_b64(file_path):
     try:
-        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-            return f.read()
-    except Exception as e:
+        if os.path.getsize(file_path) > MAX_CONTENT_BACKUP_BYTES:
+            return None
+        with open(file_path, "rb") as f:
+            return base64.b64encode(f.read()).decode("ascii")
+    except Exception:
         return None
 
 
-def write_file_content(file_path, content):
+def write_file_bytes(file_path, raw_bytes):
     try:
-        os.system(f'attrib -r "{file_path}"')
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(content)
-        print(f"\n[FIM AUTO-HEAL] Reverted unauthorized changes in: {file_path}")
+        if os.path.exists(file_path):
+            current_mode = os.stat(file_path).st_mode
+            os.chmod(file_path, current_mode | stat.S_IWUSR | stat.S_IRUSR)
+        with open(file_path, "wb") as f:
+            f.write(raw_bytes)
         return True
     except Exception as e:
-        print(f"[FIM Restore Error] {e}")
+        print(f"[FIM Restore Error] {file_path}: {e}")
         return False
 
 
@@ -45,69 +53,109 @@ def scan_and_send_fim(agent_id, monitored_directories):
         if not os.path.exists(directory):
             continue
 
-        for root, _, files in os.walk(directory):
+        for root, dirs, files in os.walk(directory):
+            dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
+
             for file_name in files:
+                if file_name.lower() in IGNORED_FILES:
+                    continue
+                if os.path.splitext(file_name)[1].lower() in IGNORED_EXTS:
+                    continue
+
                 file_path = os.path.join(root, file_name)
                 file_hash = calculate_sha256(file_path)
+                if not file_hash:
+                    continue
 
-                if file_hash:
-                    if file_path not in BASELINE_CACHE:
-                        BASELINE_CACHE[file_path] = read_file_content(file_path)
+                send_backup = False
+                if file_path not in BASELINE_CACHE:
+                    cached_b64 = read_file_b64(file_path)
+                    if cached_b64 is not None:
+                        BASELINE_CACHE[file_path] = cached_b64
+                        send_backup = True
 
-                    payload = {
-                        "agent_id": agent_id,
-                        "file_path": file_path,
-                        "hash": file_hash,
-                    }
-                    response = post("/fim/check", payload)
+                payload = {
+                    "agent_id": agent_id,
+                    "file_path": file_path,
+                    "hash": file_hash,
+                }
+                if send_backup:
+                    payload["content_b64"] = BASELINE_CACHE[file_path]
 
-                    # 1. Drift Check Logic
-                    is_drifted = False
-                    if response:
-                        if response.get("drift") is True or response.get("status") in ["Drift Detected", "drift"]:
-                            is_drifted = True
+                response = post("/fim/check", payload)
+                if not response:
+                    continue
 
-                    if is_drifted:
-                        if file_path not in ALERTED_DRIFTS:
-                            print(f"⚠️ [FIM DRIFT DETECTED] {file_path}")
-                            log_data = {
-                                "agent_id": agent_id,
-                                "event_id": 9001,
-                                "source": "FIM_INTEGRITY",
-                                "level": "Error",
-                                "log_name": "FIM File Drift Detected",
-                                "message": f"Unauthorized modification detected in monitored file: {file_path}",
-                                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-                            }
-                            res = post("/logs/", log_data)
-                            if not res:
-                                add_to_queue({"endpoint": "/logs/", "payload": log_data})
-                            ALERTED_DRIFTS.add(file_path)
+                status = response.get("status", "")
+                is_drifted = (
+                    response.get("drift") is True
+                    or status in ["Drift Detected", "drift", "drift_detected"]
+                )
 
-                    # 2. Restore Action Check
-                    if response and (response.get("action") == "restore_required" or response.get("status") == "restore_required"):
-                        clean_content = BASELINE_CACHE.get(file_path)
-                        if clean_content is not None and write_file_content(file_path, clean_content):
-                            restored_hash = calculate_sha256(file_path)
-                            
-                            post("/fim/check", {
+                # 1. Admin-triggered Restore Action
+                if (
+                    response.get("action") in ["restore", "restore_required"]
+                    or status == "restore_required"
+                ):
+                    raw_bytes = None
+                    b64_data = response.get("content_b64")
+                    text_data = response.get("content")
+                    expected_hash = response.get("baseline_hash")
+
+                    if b64_data:
+                        raw_bytes = base64.b64decode(b64_data)
+                    elif text_data is not None:
+                        raw_bytes = text_data.encode("utf-8")
+
+                    if raw_bytes is None:
+                        print(f"[FIM Restore Error] No backup content available for: {file_path}")
+                        continue
+
+                    if write_file_bytes(file_path, raw_bytes):
+                        restored_hash = calculate_sha256(file_path)
+                        if expected_hash and restored_hash != expected_hash:
+                            print(
+                                f"[FIM Restore Warning] Hash mismatch after restore on {file_path} "
+                                f"(expected {expected_hash[:12]}, got {str(restored_hash)[:12]})"
+                            )
+
+                        confirm = post(
+                            "/fim/check",
+                            {
                                 "agent_id": agent_id,
                                 "file_path": file_path,
-                                "hash": restored_hash
-                            })
+                                "hash": restored_hash,
+                            },
+                        )
 
-                            restore_data = {
-                                "agent_id": agent_id,
-                                "event_id": 9002,
-                                "source": "FIM Engine",
-                                "level": "Information",
-                                "log_name": "Configuration Restore Initiated",
-                                "message": f"System auto-healed baseline file: {file_path}",
-                                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-                            }
-                            res = post("/logs/", restore_data)
-                            if not res:
-                                add_to_queue({"endpoint": "/logs/", "payload": restore_data})
+                        if confirm and confirm.get("status") == "restored":
+                            BASELINE_CACHE[file_path] = base64.b64encode(raw_bytes).decode("ascii")
+                            ALERTED_DRIFTS.discard(file_path)
+                            print(f"[FIM AUTO-HEAL] Restored and synced: {file_path}")
 
-                            if file_path in ALERTED_DRIFTS:
-                                ALERTED_DRIFTS.remove(file_path)
+                            post(
+                                "/logs/",
+                                {
+                                    "agent_id": agent_id,
+                                    "event_id": 9002,
+                                    "source": "FIM Engine",
+                                    "level": "Information",
+                                    "log_name": "Configuration Auto-Heal Completed",
+                                    "message": f"System auto-healed baseline file: {file_path}",
+                                    "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                                },
+                            )
+                    continue
+
+                # 2. Failed restore safeguard notification
+                if status == "restore_failed":
+                    print(f"[FIM Restore Failed] {file_path}: {response.get('message')}")
+                    continue
+
+                # 3. Drift Detection (Backend already writes Alert + Log)
+                if is_drifted:
+                    if file_path not in ALERTED_DRIFTS:
+                        print(f"[FIM DRIFT DETECTED] {file_path}")
+                        ALERTED_DRIFTS.add(file_path)
+                else:
+                    ALERTED_DRIFTS.discard(file_path)

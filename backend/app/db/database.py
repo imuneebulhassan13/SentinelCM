@@ -25,3 +25,7 @@ async def close_mongo_connection():
     if client:
         client.close()
         logger.info("MongoDB Connection Closed")
+
+
+def get_database():
+    return database

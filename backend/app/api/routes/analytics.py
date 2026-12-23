@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta, timezone
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+
+from app.core.dependencies import get_current_user
 from app.models.agent import get_agent_collection
 
 router = APIRouter(prefix="/analytics", tags=["Analytics"])
@@ -11,7 +13,7 @@ def get_log_collection():
 
 
 @router.get("/summary")
-async def get_analytics_summary():
+async def get_analytics_summary(user=Depends(get_current_user)):
     logs_col = get_log_collection()
 
     # 1. Log Severity Distribution
@@ -36,7 +38,7 @@ async def get_analytics_summary():
         for item in source_res
     ]
 
-    # 3. Time-Series Event Volume (Last 24 Hours / Hourly Grouping)
+    # 3. Time-Series Event Volume (Last 24 Hours / 4-Hour Slots)
     now_utc = datetime.now(timezone.utc)
     time_series_data = []
 
@@ -45,7 +47,6 @@ async def get_analytics_summary():
         time_label = slot_time.strftime("%H:00")
         time_series_data.append({"time": time_label, "volume": 0})
 
-    # Total Logs Count
     total_logs = await logs_col.count_documents({})
 
     return {

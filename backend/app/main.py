@@ -12,7 +12,6 @@ from app.api.routes.auth import router as auth_router
 from app.api.routes.config_baseline import router as config_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.fim import router as fim_router
-from app.api.routes.heartbeat import router as heartbeat_router
 from app.api.routes.log import router as log_router
 from app.api.routes.websocket import router as ws_router
 from app.core.config import settings
@@ -46,6 +45,10 @@ async def lifespan(app: FastAPI):
 
     # Cancel Agent Monitoring Task
     monitor_task.cancel()
+    try:
+        await monitor_task
+    except asyncio.CancelledError:
+        pass
 
     # Close UDP Transport Socket
     if syslog_transport:
@@ -83,13 +86,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 # CORS Configuration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "*",  # Allows Docker container communication & local agent calls
-    ],
+    allow_origin_regex=r"^https?://.*$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -98,7 +95,6 @@ app.add_middleware(
 # Registered API Routers
 app.include_router(auth_router)
 app.include_router(agent_router)
-app.include_router(heartbeat_router)
 app.include_router(log_router)
 app.include_router(alert_router)
 app.include_router(dashboard_router)

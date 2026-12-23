@@ -1,8 +1,9 @@
 from bson import ObjectId
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, Depends, HTTPException
+
+from app.core.dependencies import get_current_user, require_admin
 from app.models.agent import get_agent_collection
 from app.services.audit_service import record_audit_log
-from app.api.dependencies import verify_admin_role  # <-- RBAC Import
 
 router = APIRouter(prefix="/alerts", tags=["Alerts"])
 
@@ -27,18 +28,17 @@ def sanitize_doc(doc):
 
 @router.get("/")
 @router.get("")
-async def get_all_alerts():
+async def get_all_alerts(user=Depends(get_current_user)):
     alerts_col, logs_col = get_collections()
 
-    # Fetch from alerts collection
-    alerts_cursor = alerts_col.find({}).sort("timestamp", -1)
-    alerts_list = await alerts_cursor.to_list(length=100)
-
-    # Fetch high severity events from logs collection
-    logs_cursor = logs_col.find(
-        {"level": {"$in": ["Error", "Critical", "High", "error", "critical", "high"]}}
-    ).sort("timestamp", -1)
-    logs_list = await logs_cursor.to_list(length=100)
+    alerts_list = await alerts_col.find({}).sort("timestamp", -1).to_list(length=100)
+    logs_list = (
+        await logs_col.find(
+            {"level": {"$in": ["Error", "Critical", "High", "error", "critical", "high"]}}
+        )
+        .sort("timestamp", -1)
+        .to_list(length=100)
+    )
 
     formatted_alerts = []
     seen_ids = set()
@@ -46,11 +46,13 @@ async def get_all_alerts():
     for raw_a in alerts_list:
         a = sanitize_doc(raw_a)
         a_id = a["_id"]
-        if "title" not in a or not a["title"]:
+        if not a.get("title"):
             a["title"] = a.get("log_name", "Security Alert")
-        if "severity" not in a or not a["severity"]:
+        if not a.get("severity"):
             a["severity"] = (
-                "High" if str(a.get("level", "")).capitalize() in ["Error", "Critical", "High"] else "Medium"
+                "High"
+                if str(a.get("level", "")).capitalize() in ["Error", "Critical", "High"]
+                else "Medium"
             )
         if "message" not in a:
             a["message"] = a.get("log_name", "Security Alert Event")
@@ -63,11 +65,13 @@ async def get_all_alerts():
         l = sanitize_doc(raw_l)
         l_id = l["_id"]
         if l_id not in seen_ids:
-            if "title" not in l or not l["title"]:
+            if not l.get("title"):
                 l["title"] = l.get("log_name", "Critical Security Event")
-            if "severity" not in l or not l["severity"]:
+            if not l.get("severity"):
                 l["severity"] = (
-                    "High" if str(l.get("level", "")).capitalize() in ["Error", "Critical", "High"] else "Medium"
+                    "High"
+                    if str(l.get("level", "")).capitalize() in ["Error", "Critical", "High"]
+                    else "Medium"
                 )
             if "acknowledged" not in l:
                 l["acknowledged"] = False
@@ -82,27 +86,28 @@ async def get_all_alerts():
 @router.patch("/{alert_id}/acknowledge")
 async def acknowledge_alert(
     alert_id: str,
-    role: str = Depends(verify_admin_role)  # <-- RBAC Middleware Injection
+    admin=Depends(require_admin),  # JWT-verified Admin-only RBAC
 ):
     alerts_col, logs_col = get_collections()
+    admin_name = admin.get("username", "admin")
+
     await record_audit_log(
-        user=f"Admin User ({role})",
+        user=admin_name,
         action="ALERT_ACKNOWLEDGE",
         resource=alert_id,
         details=f"Acknowledged security alert ID: {alert_id}",
     )
-    
+
     try:
         try:
-            obj_id = ObjectId(alert_id)
-            query = {"_id": obj_id}
+            query = {"_id": ObjectId(alert_id)}
         except Exception:
             query = {"_id": alert_id}
 
         res1 = await alerts_col.update_one(query, {"$set": {"acknowledged": True}})
         res2 = await logs_col.update_one(query, {"$set": {"acknowledged": True}})
 
-        if res1.modified_count == 0 and res2.modified_count == 0:
+        if res1.matched_count == 0 and res2.matched_count == 0:
             await alerts_col.update_one({"_id": alert_id}, {"$set": {"acknowledged": True}})
             await logs_col.update_one({"_id": alert_id}, {"$set": {"acknowledged": True}})
 

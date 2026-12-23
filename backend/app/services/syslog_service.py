@@ -1,49 +1,78 @@
 import asyncio
+import os
+import re
 from datetime import datetime, timezone
-from app.services.log_service import save_log
-from app.schemas.log import LogCreate
+
+from app.api.routes.websocket import manager
+from app.core.logger import logger
+from app.models.log import get_log_collection
 
 SYSLOG_HOST = "0.0.0.0"
-SYSLOG_PORT = 5140
+SYSLOG_PORT = int(os.getenv("SYSLOG_PORT", "5140"))
+PRI_PATTERN = re.compile(r"^<(\d+)>")
+
+
+def _parse_syslog_level(raw_message: str) -> str:
+    match = PRI_PATTERN.match(raw_message.strip())
+    if not match:
+        return "Information"
+    severity_code = int(match.group(1)) % 8
+    if severity_code <= 3:  # Emergency, Alert, Critical, Error
+        return "Error"
+    if severity_code == 4:  # Warning
+        return "Warning"
+    return "Information"    # Notice, Info, Debug
 
 
 class SyslogUDPProtocol(asyncio.DatagramProtocol):
-    def datagram_received(self, data: bytes, addr: tuple):
+    def __init__(self, loop: asyncio.AbstractEventLoop):
+        self.loop = loop
+
+    def datagram_received(self, data: bytes, addr):
         try:
-            message = data.decode("utf-8", errors="ignore").strip()
-            client_ip = addr[0]
+            raw_message = data.decode("utf-8", errors="replace").strip()
+            if not raw_message:
+                return
+            self.loop.create_task(self._store_and_broadcast(raw_message, addr))
+        except Exception as exc:
+            logger.error(f"[Syslog Parse Error] {exc}")
 
-            msg_lower = message.lower()
-            if any(k in msg_lower for k in ["error", "failed", "critical", "denied"]):
-                level = "Error"
-            elif any(k in msg_lower for k in ["warning", "warn"]):
-                level = "Warning"
-            else:
-                level = "Information"
+    async def _store_and_broadcast(self, raw_message: str, addr):
+        try:
+            sender_ip, sender_port = addr[0], addr[1]
+            level = _parse_syslog_level(raw_message)
+            clean_msg = PRI_PATTERN.sub("", raw_message).strip()
+            now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
-            standard_log = LogCreate(
-                agent_id=f"Network-{client_ip}",
-                event_id=514,
-                source="Network",
-                level=level,
-                log_name="Syslog Event",
-                message=f"[{client_ip}] {message}",
-                timestamp=datetime.now(timezone.utc)
-            )
+            log_doc = {
+                "agent_id": sender_ip,
+                "event_id": SYSLOG_PORT,
+                "source": "Network",
+                "level": level,
+                "log_name": f"Syslog ({sender_ip})",
+                "message": clean_msg,
+                "timestamp": now_str,
+            }
 
-            # Fire and forget async log saving
-            asyncio.create_task(save_log(standard_log))
-            print(f"✅ [Syslog Packet Ingested] {client_ip}: {message[:60]}")
+            logs_col = get_log_collection()
+            result = await logs_col.insert_one(log_doc)
+            log_doc["_id"] = str(result.inserted_id)
 
-        except Exception as e:
-            print(f"❌ [Syslog Error] Failed to process packet: {e}")
+            try:
+                await manager.broadcast({"event_type": "NEW_LOG", "data": log_doc})
+            except Exception as ws_err:
+                logger.error(f"[Syslog WebSocket Error] {ws_err}")
+
+            logger.info(f"[Syslog] Ingested {level} packet from {sender_ip}:{sender_port}")
+        except Exception as exc:
+            logger.error(f"[Syslog DB Error] {exc}")
 
 
 async def start_syslog_server():
     loop = asyncio.get_running_loop()
-    transport, protocol = await loop.create_datagram_endpoint(
-        lambda: SyslogUDPProtocol(),
-        local_addr=(SYSLOG_HOST, SYSLOG_PORT)
+    transport, _ = await loop.create_datagram_endpoint(
+        lambda: SyslogUDPProtocol(loop),
+        local_addr=(SYSLOG_HOST, SYSLOG_PORT),
     )
-    print(f"🚀 Syslog UDP Server listening on {SYSLOG_HOST}:{SYSLOG_PORT}")
+    logger.info(f"UDP Syslog Server listening on {SYSLOG_HOST}:{SYSLOG_PORT}")
     return transport
