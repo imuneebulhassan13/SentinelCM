@@ -5,7 +5,7 @@ from collectors.event_parser import parse_event
 from collectors.fim import scan_and_send_fim
 from collectors.queue_manager import flush_queue
 from collectors.windows_events import read_events
-from config.config import AGENT_VERSION
+from config.config import AGENT_VERSION, SERVER_URL
 from config.config_manager import config_exists, load_config, save_config
 from core.api import post
 from core.heartbeat import send_heartbeat
@@ -23,6 +23,22 @@ def is_valid_agent_id(value):
         return False
     cleaned = str(value).strip()
     return bool(cleaned) and cleaned.upper() not in {"UNREGISTERED", "UNKNOWN"}
+
+
+def safe_load_config():
+    if not config_exists():
+        return {}
+    try:
+        cfg = load_config()
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def persist_agent_id(new_id):
+    cfg = safe_load_config()
+    cfg["agent_id"] = new_id
+    save_config(cfg)
 
 
 def build_register_payload(existing_id=None):
@@ -43,7 +59,7 @@ def try_register(existing_id=None):
     response = register_agent(payload)
     if response and is_valid_agent_id(response.get("agent_id")):
         new_id = str(response["agent_id"]).strip()
-        save_config({"agent_id": new_id})
+        persist_agent_id(new_id)
         print(
             f"[Agent] Synced: {new_id} "
             f"({payload['hostname']} | {payload['ip_address']} | {payload['operating_system']})"
@@ -52,13 +68,13 @@ def try_register(existing_id=None):
     return None
 
 
+print(f"[Agent] Starting SentinelCM Agent v{AGENT_VERSION} -> {SERVER_URL}")
+
 agent_id = None
-if config_exists():
-    config = load_config() or {}
-    saved_id = config.get("agent_id")
-    if is_valid_agent_id(saved_id):
-        agent_id = str(saved_id).strip()
-        print(f"Existing Agent: {agent_id}")
+saved_id = safe_load_config().get("agent_id")
+if is_valid_agent_id(saved_id):
+    agent_id = str(saved_id).strip()
+    print(f"Existing Agent: {agent_id}")
 
 needs_reregister = False
 synced_id = try_register(agent_id)
