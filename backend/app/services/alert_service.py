@@ -1,50 +1,87 @@
 from datetime import datetime, timezone
+
 from app.api.routes.websocket import manager
 from app.models.alert import get_alert_collection
+from app.services.correlation_service import evaluate_correlation_rules, utc_iso
+
+
+def _normalize_timestamp_iso(raw_ts) -> str:
+    if isinstance(raw_ts, datetime):
+        return utc_iso(raw_ts)
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        try:
+            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            return utc_iso(dt)
+        except Exception:
+            pass
+    return utc_iso()
+
 
 async def create_alert_from_log(log):
-    level_str = str(log.level).upper()
-    
-    # Generate alerts for Error, Critical, High, and Network Warnings
+    # 1. Run Sliding-Window Correlation Rule Engine on EVERY event (even Info/Warning)
+    triggered_rules = []
+    suppress_generic = False
+    try:
+        corr = await evaluate_correlation_rules(log)
+        triggered_rules = corr.get("triggered_rules", [])
+        suppress_generic = bool(corr.get("suppress_generic_alert", False))
+    except Exception as corr_err:
+        print(f"[Correlation Engine Error]: {corr_err}")
+
+    # Avoid duplicate generic card when a threshold=1 High/Critical rule already fired
+    if suppress_generic:
+        return True
+
+    # 2. Standard single-event alerting
+    level_str = str(getattr(log, "level", "")).upper()
     if level_str not in ["ERROR", "CRITICAL", "HIGH", "WARNING"]:
-        return False
+        return bool(triggered_rules)
 
     alerts = get_alert_collection()
     severity = "High" if level_str in ["ERROR", "CRITICAL", "HIGH"] else "Medium"
-
-    dt_timestamp = log.timestamp
-    if isinstance(dt_timestamp, datetime) and dt_timestamp.tzinfo is None:
-        dt_timestamp = dt_timestamp.replace(tzinfo=timezone.utc)
+    source = str(getattr(log, "source", "") or "System")
+    message = str(getattr(log, "message", "") or "")
+    agent_id = str(getattr(log, "agent_id", "") or "unknown")
+    event_id = getattr(log, "event_id", None)
+    level = str(getattr(log, "level", "Warning"))
+    iso_timestamp = _normalize_timestamp_iso(getattr(log, "timestamp", None))
 
     alert = {
-        "agent_id": log.agent_id,
-        "alert_type": "Network Threat" if "Network" in str(log.source) else ("FIM Drift" if "FIM" in str(log.source) else "Log Event"),
+        "agent_id": agent_id,
+        "alert_type": (
+            "Network Threat"
+            if "Network" in source
+            else ("FIM Drift" if "FIM" in source else "Log Event")
+        ),
         "severity": severity,
-        "title": f"{log.level} Event Detected ({log.source})",
-        "message": log.message,
-        "source": log.source,
-        "event_id": log.event_id,
-        "timestamp": dt_timestamp,
+        "title": f"{level} Event Detected ({source})",
+        "message": message,
+        "source": source,
+        "event_id": event_id,
+        "timestamp": iso_timestamp,
         "acknowledged": False,
     }
 
     inserted = await alerts.insert_one(alert)
 
-    # Real-time WebSocket Broadcast
     try:
-        await manager.broadcast({
-            "event_type": "NEW_ALERT",
-            "data": {
-                "_id": str(inserted.inserted_id),
-                "agent_id": log.agent_id,
-                "severity": severity,
-                "title": alert["title"],
-                "message": log.message,
-                "source": log.source,
-                "timestamp": dt_timestamp.isoformat(),
-                "acknowledged": False,
+        await manager.broadcast(
+            {
+                "event_type": "NEW_ALERT",
+                "data": {
+                    "_id": str(inserted.inserted_id),
+                    "agent_id": agent_id,
+                    "alert_type": alert["alert_type"],
+                    "severity": severity,
+                    "title": alert["title"],
+                    "message": message,
+                    "source": source,
+                    "event_id": event_id,
+                    "timestamp": iso_timestamp,
+                    "acknowledged": False,
+                },
             }
-        })
+        )
     except Exception as e:
         print(f"[Alert WS Error] {e}")
 

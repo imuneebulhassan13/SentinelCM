@@ -2,8 +2,8 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, status
-from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.api.routes import analytics, audit
 from app.api.routes.agent import router as agent_router
@@ -13,10 +13,12 @@ from app.api.routes.config_baseline import router as config_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.fim import router as fim_router
 from app.api.routes.log import router as log_router
+from app.api.routes.rules import router as rules_router
 from app.api.routes.websocket import router as ws_router
 from app.core.config import settings
 from app.core.logger import logger
 from app.db.database import close_mongo_connection, connect_to_mongo
+from app.services.correlation_service import reload_rules_cache, seed_default_rules
 from app.services.monitor_service import monitor_agents
 from app.services.syslog_service import start_syslog_server
 
@@ -28,7 +30,15 @@ async def lifespan(app: FastAPI):
     # 1. Connect to MongoDB Container Instance
     await connect_to_mongo()
 
-    # 2. Start UDP Syslog Server as a non-blocking background task
+    # 2. Seed default rules & warm in-memory Correlation Engine cache
+    try:
+        await seed_default_rules()
+        cached = await reload_rules_cache()
+        logger.info(f"✅ Correlation Rule Engine initialized ({len(cached)} active rules).")
+    except Exception as e:
+        logger.error(f"❌ Failed to initialize Correlation Rule Engine: {e}")
+
+    # 3. Start UDP Syslog Server as a non-blocking background task
     syslog_transport = None
     try:
         syslog_transport = await start_syslog_server()
@@ -36,40 +46,36 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"❌ Failed to start UDP Syslog Server: {e}")
 
-    # 3. Start Agent Heartbeat & Offline Status Monitoring
+    # 4. Start Agent Heartbeat & Offline Status Monitoring
     monitor_task = asyncio.create_task(monitor_agents())
 
     yield
 
     logger.info("🛑 Stopping SentinelCM Backend Engine...")
 
-    # Cancel Agent Monitoring Task
     monitor_task.cancel()
     try:
         await monitor_task
     except asyncio.CancelledError:
         pass
 
-    # Close UDP Transport Socket
     if syslog_transport:
         syslog_transport.close()
         logger.info("🔌 UDP Syslog Server socket closed.")
 
-    # Close MongoDB Connection
     await close_mongo_connection()
 
 
 app = FastAPI(
     title=getattr(settings, "APP_NAME", "SentinelCM SIEM Platform API"),
-    version=getattr(settings, "APP_VERSION", "1.0.0"),
-    description="Enterprise SIEM Engine for Centralized Log Ingestion, FIM, Alerting & Threat Analytics",
+    version=getattr(settings, "APP_VERSION", "2.0.0"),
+    description="Enterprise SIEM Engine for Centralized Log Ingestion, FIM, Correlation Rules & Threat Analytics",
     lifespan=lifespan,
     docs_url="/docs",
     redoc_url="/redoc",
 )
 
 
-# Global Exception Boundary Handler
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logger.error(f"Unhandled Exception on {request.method} {request.url.path}: {str(exc)}", exc_info=True)
@@ -83,7 +89,6 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 
-# CORS Configuration
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"^https?://.*$",
@@ -97,6 +102,7 @@ app.include_router(auth_router)
 app.include_router(agent_router)
 app.include_router(log_router)
 app.include_router(alert_router)
+app.include_router(rules_router)
 app.include_router(dashboard_router)
 app.include_router(config_router)
 app.include_router(ws_router)
@@ -109,7 +115,7 @@ app.include_router(audit.router)
 async def root():
     return {
         "message": "Welcome to SentinelCM API",
-        "version": getattr(settings, "APP_VERSION", "1.0.0"),
+        "version": getattr(settings, "APP_VERSION", "2.0.0"),
         "status": "Running",
     }
 

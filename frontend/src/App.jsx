@@ -28,6 +28,23 @@ const SEVERITY_COLOR_MAP = {
   Info: '#10b981',
 }
 
+const INITIAL_RULE_FORM = {
+  name: '',
+  description: '',
+  severity: 'High',
+  match_source: '',
+  match_level: '',
+  match_event_id: '',
+  keyword: '',
+  threshold: 3,
+  window_seconds: 60,
+  cooldown_seconds: 60,
+  group_by_agent: true,
+  mitre_id: '',
+  mitre_tactic: '',
+  enabled: true,
+}
+
 const parseUTC = (dateString) => {
   if (!dateString) return null
   const rawStr = String(dateString).trim().replace(' ', 'T')
@@ -73,6 +90,32 @@ const getFimStatusBadge = (base) => {
   return { label: base.status || 'In Sync', cls: 'information', isDrifted: false }
 }
 
+const extractErrorDetail = async (response) => {
+  let detail = `Request failed (${response.status})`
+  try {
+    const errData = await response.json()
+    if (errData?.detail) {
+      detail = Array.isArray(errData.detail)
+        ? errData.detail.map((d) => d.msg || String(d)).join(', ')
+        : String(errData.detail)
+    }
+  } catch {
+    // ignore JSON parse errors
+  }
+  return detail
+}
+
+const describeRuleConditions = (rule) => {
+  const parts = []
+  if (rule.match_source) parts.push(`source="${rule.match_source}"`)
+  if (rule.match_level) parts.push(`level="${rule.match_level}"`)
+  if (rule.match_event_id !== null && rule.match_event_id !== undefined && rule.match_event_id !== '') {
+    parts.push(`event_id=${rule.match_event_id}`)
+  }
+  if (rule.keyword) parts.push(`keyword~[${rule.keyword}]`)
+  return parts.length > 0 ? parts.join(' AND ') : 'Any event'
+}
+
 function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false)
   const [authChecking, setAuthChecking] = useState(true)
@@ -94,6 +137,17 @@ function App() {
   const [agents, setAgents] = useState([])
   const [baselines, setBaselines] = useState([])
   const [selectedItem, setSelectedItem] = useState(null)
+
+  // Correlation Rules state
+  const [rules, setRules] = useState([])
+  const [rulesEngine, setRulesEngine] = useState(null)
+  const [rulesLoading, setRulesLoading] = useState(false)
+  const [rulesNotice, setRulesNotice] = useState('')
+  const [rulesError, setRulesError] = useState('')
+  const [showRuleModal, setShowRuleModal] = useState(false)
+  const [ruleForm, setRuleForm] = useState(INITIAL_RULE_FORM)
+  const [ruleFormError, setRuleFormError] = useState('')
+  const [ruleSubmitting, setRuleSubmitting] = useState(false)
 
   const [analytics, setAnalytics] = useState({
     total_logs: 0,
@@ -207,7 +261,10 @@ function App() {
 
   useEffect(() => {
     const onKeyDown = (e) => {
-      if (e.key === 'Escape') setSelectedItem(null)
+      if (e.key === 'Escape') {
+        setSelectedItem(null)
+        setShowRuleModal(false)
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -338,6 +395,25 @@ function App() {
     }
   }, [apiFetch])
 
+  const fetchRules = useCallback(async () => {
+    setRulesLoading(true)
+    setRulesError('')
+    try {
+      const res = await apiFetch(`${API_URL}/rules/`)
+      if (res.ok) {
+        const result = await res.json()
+        setRules(result.rules || [])
+        setRulesEngine(result.engine || null)
+      } else {
+        setRulesError(await extractErrorDetail(res))
+      }
+    } catch (err) {
+      setRulesError(err.message)
+    } finally {
+      setRulesLoading(false)
+    }
+  }, [apiFetch])
+
   useEffect(() => {
     if (!isAuthenticated || activePage !== 'dashboard') return
     fetchDashboard()
@@ -352,6 +428,11 @@ function App() {
     if (!isAuthenticated || activePage !== 'alerts') return
     fetchAlerts()
   }, [isAuthenticated, activePage, fetchAlerts])
+
+  useEffect(() => {
+    if (!isAuthenticated || activePage !== 'rules') return
+    fetchRules()
+  }, [isAuthenticated, activePage, fetchRules])
 
   useEffect(() => {
     if (!isAuthenticated || activePage !== 'configuration') return
@@ -377,6 +458,122 @@ function App() {
       }
     } catch (err) {
       setStatusNotice(`Restore error: ${err.message}`)
+    }
+  }
+
+  const handleCreateRule = async (e) => {
+    e.preventDefault()
+    setRuleFormError('')
+    setRulesNotice('')
+
+    if (ruleForm.name.trim().length < 3) {
+      setRuleFormError('Rule name must be at least 3 characters.')
+      return
+    }
+
+    const parsedEventId =
+      String(ruleForm.match_event_id).trim() === ''
+        ? null
+        : parseInt(ruleForm.match_event_id, 10)
+    if (parsedEventId !== null && isNaN(parsedEventId)) {
+      setRuleFormError('Event ID must be a valid number.')
+      return
+    }
+
+    const hasCondition =
+      ruleForm.match_source.trim() ||
+      ruleForm.match_level.trim() ||
+      parsedEventId !== null ||
+      ruleForm.keyword.trim()
+    if (!hasCondition) {
+      setRuleFormError('Enter at least one match condition (Source, Level, Event ID, or Keyword).')
+      return
+    }
+
+    const payload = {
+      name: ruleForm.name.trim(),
+      description: ruleForm.description.trim(),
+      severity: ruleForm.severity,
+      enabled: Boolean(ruleForm.enabled),
+      match_source: ruleForm.match_source.trim() || null,
+      match_level: ruleForm.match_level.trim() || null,
+      match_event_id: parsedEventId,
+      keyword: ruleForm.keyword.trim() || null,
+      threshold: Math.max(1, parseInt(ruleForm.threshold, 10) || 1),
+      window_seconds: Math.max(1, parseInt(ruleForm.window_seconds, 10) || 60),
+      cooldown_seconds: Math.max(0, parseInt(ruleForm.cooldown_seconds, 10) || 0),
+      group_by_agent: Boolean(ruleForm.group_by_agent),
+      mitre_id: ruleForm.mitre_id.trim() || null,
+      mitre_tactic: ruleForm.mitre_tactic.trim() || null,
+    }
+
+    setRuleSubmitting(true)
+    try {
+      const res = await apiFetch(`${API_URL}/rules/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      if (res.ok) {
+        const created = await res.json()
+        setShowRuleModal(false)
+        setRuleForm(INITIAL_RULE_FORM)
+        setRulesNotice(`Rule created: "${created.name}"`)
+        fetchRules()
+      } else {
+        setRuleFormError(await extractErrorDetail(res))
+      }
+    } catch (err) {
+      setRuleFormError(err.message)
+    } finally {
+      setRuleSubmitting(false)
+    }
+  }
+
+  const handleToggleRule = async (e, rule) => {
+    e.stopPropagation()
+    setRulesNotice('')
+    setRulesError('')
+    try {
+      const res = await apiFetch(`${API_URL}/rules/${rule._id}/toggle`, {
+        method: 'PATCH',
+      })
+      if (res.ok) {
+        const updated = await res.json()
+        setRulesNotice(`"${updated.name}" is now ${updated.enabled ? 'ENABLED' : 'DISABLED'}.`)
+        fetchRules()
+      } else {
+        setRulesError(await extractErrorDetail(res))
+      }
+    } catch (err) {
+      setRulesError(err.message)
+    }
+  }
+
+  const handleDeleteRule = async (e, rule) => {
+    e.stopPropagation()
+    const warn = rule.is_builtin
+      ? `Delete built-in rule "${rule.name}"? You can recreate it later.`
+      : `Delete correlation rule "${rule.name}"?`
+    if (!window.confirm(warn)) return
+
+    setRulesNotice('')
+    setRulesError('')
+    try {
+      const res = await apiFetch(`${API_URL}/rules/${rule._id}`, {
+        method: 'DELETE',
+      })
+      if (res.ok) {
+        setRulesNotice(`Deleted rule "${rule.name}".`)
+        if (selectedItem?.type === 'rule' && selectedItem.data?._id === rule._id) {
+          setSelectedItem(null)
+        }
+        fetchRules()
+      } else {
+        setRulesError(await extractErrorDetail(res))
+      }
+    } catch (err) {
+      setRulesError(err.message)
     }
   }
 
@@ -432,6 +629,12 @@ function App() {
             >
               <span className="nav-icon">!</span> Alerts
             </button>
+            <button
+              className={`nav-item ${activePage === 'rules' ? 'active' : ''}`}
+              onClick={() => setActivePage('rules')}
+            >
+              <span className="nav-icon">⚙</span> Rules
+            </button>
           </div>
           <div className="nav-section">
             <span className="nav-label">ASSETS</span>
@@ -465,6 +668,8 @@ function App() {
               setCurrentUser(null)
               setUserRole('analyst')
               setSelectedItem(null)
+              setShowRuleModal(false)
+              setRules([])
               setIsAuthenticated(false)
             }}
           >
@@ -476,7 +681,7 @@ function App() {
       <div className="main-area">
         <header className="topbar">
           <div>
-            <h2>{activePage.toUpperCase()}</h2>
+            <h2>{activePage === 'rules' ? 'CORRELATION RULES' : activePage.toUpperCase()}</h2>
             <p>Centralized Security Information and Event Management</p>
           </div>
           <div className="system-status">
@@ -656,9 +861,8 @@ function App() {
                   <div className="logs-panel logs-empty">No security alerts triggered.</div>
                 ) : (
                   alerts.map((alert, idx) => {
-                    const isHigh = ['Error', 'Critical', 'High', 'ERROR', 'CRITICAL'].includes(
-                      alert.severity || alert.level
-                    )
+                    const sevRaw = String(alert.severity || alert.level || 'Warning')
+                    const isHigh = ['error', 'critical', 'high'].includes(sevRaw.toLowerCase())
                     const ag = getAgentLabel(alert.agent_id)
                     return (
                       <div
@@ -671,8 +875,22 @@ function App() {
                         <div className="alert-header">
                           <div className="alert-tags">
                             <span className={`severity-tag ${isHigh ? 'high' : 'medium'}`}>
-                              {alert.severity || alert.level || 'Warning'}
+                              {sevRaw}
                             </span>
+                            {alert.alert_type === 'Correlation Alert' && (
+                              <span className="rule-type-badge">CORRELATION</span>
+                            )}
+                            {alert.mitre_id && (
+                              <span className="mitre-badge" title={alert.mitre_tactic || 'MITRE ATT&CK'}>
+                                {alert.mitre_id}
+                                {alert.mitre_tactic ? ` · ${alert.mitre_tactic}` : ''}
+                              </span>
+                            )}
+                            {alert.matched_count ? (
+                              <span className="badge">
+                                {alert.matched_count}x / {alert.window_seconds || 60}s
+                              </span>
+                            ) : null}
                             <span className="badge">{alert.source || 'FIM'}</span>
                             <span className="badge">{ag.name}</span>
                             {alert.acknowledged && <span className="status-resolved">✓ Resolved</span>}
@@ -689,6 +907,128 @@ function App() {
                 )}
               </div>
             </div>
+          )}
+
+          {activePage === 'rules' && (
+            <section className="logs-page">
+              <div className="page-header logs-header-flex">
+                <div>
+                  <h2>Correlation Rule Engine</h2>
+                  <p>
+                    Sliding-window detection rules evaluated in real time on ingested logs, FIM, and UDP syslog{' '}
+                    {rulesEngine && (
+                      <span className="engine-pill">
+                        Active in cache: {rulesEngine.cached_enabled_rules} · Live buckets: {rulesEngine.active_window_buckets}
+                      </span>
+                    )}
+                  </p>
+                </div>
+                <div className="header-actions">
+                  <button className="btn-refresh" onClick={fetchRules}>Refresh</button>
+                  {userRole === 'admin' && (
+                    <button
+                      className="btn-primary-rule"
+                      onClick={() => {
+                        setRuleFormError('')
+                        setRuleForm(INITIAL_RULE_FORM)
+                        setShowRuleModal(true)
+                      }}
+                    >
+                      + New Rule
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {userRole !== 'admin' && (
+                <div className="status-banner">
+                  Read-only access — Admin role is required to create, toggle, or delete correlation rules.
+                </div>
+              )}
+              {rulesNotice && <div className="status-banner">{rulesNotice}</div>}
+              {rulesError && <div className="status-banner error-banner">{rulesError}</div>}
+
+              {rulesLoading ? (
+                <div className="logs-panel logs-empty"><strong>Loading correlation rules...</strong></div>
+              ) : rules.length === 0 ? (
+                <div className="logs-panel logs-empty">No correlation rules configured yet.</div>
+              ) : (
+                <div className="rules-list">
+                  {rules.map((rule) => {
+                    const sevLower = String(rule.severity || 'High').toLowerCase()
+                    const isHigh = ['critical', 'high'].includes(sevLower)
+                    return (
+                      <div
+                        key={rule._id}
+                        className={`rule-card clickable ${rule.enabled ? '' : 'rule-disabled'}`}
+                        onClick={() => setSelectedItem({ type: 'rule', data: rule })}
+                      >
+                        <div className="rule-card-top">
+                          <div className="alert-tags">
+                            <span className={`severity-tag ${isHigh ? 'high' : 'medium'}`}>
+                              {rule.severity}
+                            </span>
+                            <span className={`rule-state-pill ${rule.enabled ? 'on' : 'off'}`}>
+                              {rule.enabled ? 'ENABLED' : 'DISABLED'}
+                            </span>
+                            <span className="badge">{rule.is_builtin ? 'Built-in' : 'Custom'}</span>
+                            {rule.mitre_id && (
+                              <span className="mitre-badge" title={rule.mitre_tactic || 'MITRE ATT&CK'}>
+                                {rule.mitre_id}
+                                {rule.mitre_tactic ? ` · ${rule.mitre_tactic}` : ''}
+                              </span>
+                            )}
+                          </div>
+
+                          {userRole === 'admin' && (
+                            <div className="rule-actions">
+                              <button
+                                className={`btn-toggle-rule ${rule.enabled ? 'disable' : 'enable'}`}
+                                onClick={(e) => handleToggleRule(e, rule)}
+                              >
+                                {rule.enabled ? 'Disable' : 'Enable'}
+                              </button>
+                              <button
+                                className="btn-delete-rule"
+                                onClick={(e) => handleDeleteRule(e, rule)}
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        <h4 className="alert-title-text">{rule.name}</h4>
+                        {rule.description && <p className="rule-desc">{rule.description}</p>}
+
+                        <div className="rule-meta-grid">
+                          <div className="rule-meta-item">
+                            <span className="rule-meta-label">Condition</span>
+                            <code className="rule-condition">{describeRuleConditions(rule)}</code>
+                          </div>
+                          <div className="rule-meta-item">
+                            <span className="rule-meta-label">Window</span>
+                            <span>
+                              {rule.threshold} event(s) / {rule.window_seconds}s · Cooldown {rule.cooldown_seconds}s
+                              {rule.group_by_agent ? ' · Per-Agent' : ' · Global'}
+                            </span>
+                          </div>
+                          <div className="rule-meta-item">
+                            <span className="rule-meta-label">Triggered</span>
+                            <span>
+                              <strong>{rule.trigger_count || 0}</strong> time(s)
+                              {rule.last_triggered
+                                ? ` · Last: ${formatPST(rule.last_triggered)} (${timeAgo(rule.last_triggered)})`
+                                : ' · Never'}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </section>
           )}
 
           {activePage === 'agents' && (
@@ -830,6 +1170,194 @@ function App() {
         </main>
       </div>
 
+      {/* Create Correlation Rule Modal (Admin Only) */}
+      {showRuleModal && (
+        <div className="modal-overlay" onClick={() => setShowRuleModal(false)}>
+          <div className="modal-card rule-modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>Create Custom Correlation Rule</h3>
+              <button className="modal-close" onClick={() => setShowRuleModal(false)}>×</button>
+            </div>
+            <form className="modal-body rule-form" onSubmit={handleCreateRule}>
+              {ruleFormError && <div className="status-banner error-banner">{ruleFormError}</div>}
+
+              <div className="rule-form-grid">
+                <div className="rule-field rule-field-full">
+                  <label>Rule Name *</label>
+                  <input
+                    type="text"
+                    required
+                    minLength={3}
+                    placeholder="e.g., Suspicious Encoded PowerShell"
+                    value={ruleForm.name}
+                    onChange={(e) => setRuleForm({ ...ruleForm, name: e.target.value })}
+                  />
+                </div>
+
+                <div className="rule-field rule-field-full">
+                  <label>Description</label>
+                  <input
+                    type="text"
+                    placeholder="Short description of what this rule detects"
+                    value={ruleForm.description}
+                    onChange={(e) => setRuleForm({ ...ruleForm, description: e.target.value })}
+                  />
+                </div>
+
+                <div className="rule-field">
+                  <label>Severity</label>
+                  <select
+                    value={ruleForm.severity}
+                    onChange={(e) => setRuleForm({ ...ruleForm, severity: e.target.value })}
+                  >
+                    <option value="Critical">Critical</option>
+                    <option value="High">High</option>
+                    <option value="Medium">Medium</option>
+                    <option value="Low">Low</option>
+                  </select>
+                </div>
+
+                <div className="rule-field">
+                  <label>Source (optional)</label>
+                  <input
+                    type="text"
+                    placeholder="e.g., Network, FIM, Windows, Linux"
+                    value={ruleForm.match_source}
+                    onChange={(e) => setRuleForm({ ...ruleForm, match_source: e.target.value })}
+                  />
+                </div>
+
+                <div className="rule-field">
+                  <label>Log Level (optional)</label>
+                  <select
+                    value={ruleForm.match_level}
+                    onChange={(e) => setRuleForm({ ...ruleForm, match_level: e.target.value })}
+                  >
+                    <option value="">Any Level</option>
+                    <option value="Information">Information</option>
+                    <option value="Warning">Warning</option>
+                    <option value="Error">Error</option>
+                    <option value="Critical">Critical</option>
+                  </select>
+                </div>
+
+                <div className="rule-field">
+                  <label>Event ID (optional)</label>
+                  <input
+                    type="number"
+                    placeholder="e.g., 4625"
+                    value={ruleForm.match_event_id}
+                    onChange={(e) => setRuleForm({ ...ruleForm, match_event_id: e.target.value })}
+                  />
+                </div>
+
+                <div className="rule-field rule-field-full">
+                  <label>Keywords (comma-separated OR match)</label>
+                  <input
+                    type="text"
+                    placeholder="e.g., -EncodedCommand, mimikatz, Failed password"
+                    value={ruleForm.keyword}
+                    onChange={(e) => setRuleForm({ ...ruleForm, keyword: e.target.value })}
+                  />
+                </div>
+
+                <div className="rule-field">
+                  <label>Threshold (events)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1000}
+                    required
+                    value={ruleForm.threshold}
+                    onChange={(e) => setRuleForm({ ...ruleForm, threshold: e.target.value })}
+                  />
+                </div>
+
+                <div className="rule-field">
+                  <label>Window (seconds)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={86400}
+                    required
+                    value={ruleForm.window_seconds}
+                    onChange={(e) => setRuleForm({ ...ruleForm, window_seconds: e.target.value })}
+                  />
+                </div>
+
+                <div className="rule-field">
+                  <label>Cooldown (seconds)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={86400}
+                    required
+                    value={ruleForm.cooldown_seconds}
+                    onChange={(e) => setRuleForm({ ...ruleForm, cooldown_seconds: e.target.value })}
+                  />
+                </div>
+
+                <div className="rule-field">
+                  <label>MITRE Technique ID (optional)</label>
+                  <input
+                    type="text"
+                    placeholder="e.g., T1059"
+                    value={ruleForm.mitre_id}
+                    onChange={(e) => setRuleForm({ ...ruleForm, mitre_id: e.target.value })}
+                  />
+                </div>
+
+                <div className="rule-field">
+                  <label>MITRE Tactic (optional)</label>
+                  <input
+                    type="text"
+                    placeholder="e.g., Execution"
+                    value={ruleForm.mitre_tactic}
+                    onChange={(e) => setRuleForm({ ...ruleForm, mitre_tactic: e.target.value })}
+                  />
+                </div>
+
+                <div className="rule-field rule-checkbox-row">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={ruleForm.group_by_agent}
+                      onChange={(e) => setRuleForm({ ...ruleForm, group_by_agent: e.target.checked })}
+                    />{' '}
+                    Count events per agent
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={ruleForm.enabled}
+                      onChange={(e) => setRuleForm({ ...ruleForm, enabled: e.target.checked })}
+                    />{' '}
+                    Start enabled
+                  </label>
+                </div>
+              </div>
+
+              <div className="rule-form-actions">
+                <button
+                  type="button"
+                  className="btn-refresh"
+                  onClick={() => setShowRuleModal(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn-primary-rule"
+                  disabled={ruleSubmitting}
+                >
+                  {ruleSubmitting ? 'Creating...' : 'Create Rule'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Click-to-View Detail Modal */}
       {selectedItem && (
         <div className="modal-overlay" onClick={() => setSelectedItem(null)}>
@@ -840,19 +1368,22 @@ function App() {
                 {selectedItem.type === 'alert' && 'Security Alert Details'}
                 {selectedItem.type === 'agent' && 'Agent Details'}
                 {selectedItem.type === 'fim' && 'FIM Baseline Details'}
+                {selectedItem.type === 'rule' && 'Correlation Rule Details'}
               </h3>
               <button className="modal-close" onClick={() => setSelectedItem(null)}>×</button>
             </div>
             <div className="modal-body">
               <div className="detail-grid">
+                {selectedItem.type !== 'rule' && (
+                  <div className="detail-field">
+                    <label>Agent</label>
+                    <span>
+                      {getAgentLabel(selectedItem.data.agent_id).name} ({selectedItem.data.agent_id || 'N/A'})
+                    </span>
+                  </div>
+                )}
                 <div className="detail-field">
-                  <label>Agent</label>
-                  <span>
-                    {getAgentLabel(selectedItem.data.agent_id).name} ({selectedItem.data.agent_id || 'N/A'})
-                  </span>
-                </div>
-                <div className="detail-field">
-                  <label>Timestamp (PKT)</label>
+                  <label>{selectedItem.type === 'rule' ? 'Last Updated (PKT)' : 'Timestamp (PKT)'}</label>
                   <span>
                     {formatPST(
                       selectedItem.data.last_heartbeat ||
@@ -866,7 +1397,7 @@ function App() {
                     )})
                   </span>
                 </div>
-                {selectedItem.data.event_id !== undefined && (
+                {selectedItem.data.event_id !== undefined && selectedItem.data.event_id !== null && (
                   <div className="detail-field">
                     <label>Event ID</label>
                     <span>{selectedItem.data.event_id}</span>
@@ -877,6 +1408,29 @@ function App() {
                     <label>Level / Status</label>
                     <span>
                       {selectedItem.data.severity || selectedItem.data.level || selectedItem.data.status}
+                    </span>
+                  </div>
+                )}
+                {selectedItem.data.mitre_id && (
+                  <div className="detail-field">
+                    <label>MITRE ATT&amp;CK</label>
+                    <span>
+                      {selectedItem.data.mitre_id}
+                      {selectedItem.data.mitre_tactic ? ` (${selectedItem.data.mitre_tactic})` : ''}
+                    </span>
+                  </div>
+                )}
+                {selectedItem.data.rule_name && (
+                  <div className="detail-field">
+                    <label>Triggered Rule</label>
+                    <span>{selectedItem.data.rule_name}</span>
+                  </div>
+                )}
+                {selectedItem.data.matched_count !== undefined && selectedItem.data.matched_count !== null && (
+                  <div className="detail-field">
+                    <label>Matched Window</label>
+                    <span>
+                      {selectedItem.data.matched_count} event(s) in {selectedItem.data.window_seconds || 60}s
                     </span>
                   </div>
                 )}

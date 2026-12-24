@@ -2,10 +2,12 @@ import asyncio
 import os
 import re
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from app.api.routes.websocket import manager
 from app.core.logger import logger
 from app.models.log import get_log_collection
+from app.services.alert_service import create_alert_from_log
 
 SYSLOG_HOST = "0.0.0.0"
 SYSLOG_PORT = int(os.getenv("SYSLOG_PORT", "5140"))
@@ -62,6 +64,12 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
                 await manager.broadcast({"event_type": "NEW_LOG", "data": log_doc})
             except Exception as ws_err:
                 logger.error(f"[Syslog WebSocket Error] {ws_err}")
+
+            # Trigger Correlation Rule Engine & Alerting for UDP Syslog packets
+            try:
+                await create_alert_from_log(SimpleNamespace(**log_doc))
+            except Exception as alert_err:
+                logger.error(f"[Syslog Alert/Rule Error] {alert_err}")
 
             logger.info(f"[Syslog] Ingested {level} packet from {sender_ip}:{sender_port}")
         except Exception as exc:
