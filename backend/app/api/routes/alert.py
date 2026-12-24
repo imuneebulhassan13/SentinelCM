@@ -1,5 +1,7 @@
+from datetime import datetime, timezone
+
 from bson import ObjectId
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.core.dependencies import get_current_user, require_admin
 from app.models.agent import get_agent_collection
@@ -15,11 +17,13 @@ def get_collections():
 
 
 def sanitize_doc(doc):
-    """Ensure all BSON/ObjectId fields are converted to string safely."""
+    """Ensure all BSON/ObjectId and datetime fields are JSON-safe."""
     clean = {}
     for k, v in doc.items():
         if isinstance(v, ObjectId):
             clean[k] = str(v)
+        elif isinstance(v, datetime):
+            clean[k] = v.isoformat()
         else:
             clean[k] = v
     clean["_id"] = str(doc.get("_id", ""))
@@ -28,24 +32,21 @@ def sanitize_doc(doc):
 
 @router.get("/")
 @router.get("")
-async def get_all_alerts(user=Depends(get_current_user)):
+async def get_all_alerts(
+    include_error_logs: bool = Query(
+        default=False,
+        description="Include raw Error/Critical log rows alongside dedicated alert documents",
+    ),
+    user=Depends(get_current_user),
+):
     alerts_col, logs_col = get_collections()
-
     alerts_list = await alerts_col.find({}).sort("timestamp", -1).to_list(length=100)
-    logs_list = (
-        await logs_col.find(
-            {"level": {"$in": ["Error", "Critical", "High", "error", "critical", "high"]}}
-        )
-        .sort("timestamp", -1)
-        .to_list(length=100)
-    )
 
     formatted_alerts = []
     seen_ids = set()
 
     for raw_a in alerts_list:
         a = sanitize_doc(raw_a)
-        a_id = a["_id"]
         if not a.get("title"):
             a["title"] = a.get("log_name", "Security Alert")
         if not a.get("severity"):
@@ -59,12 +60,21 @@ async def get_all_alerts(user=Depends(get_current_user)):
         if "acknowledged" not in a:
             a["acknowledged"] = False
         formatted_alerts.append(a)
-        seen_ids.add(a_id)
+        seen_ids.add(a["_id"])
 
-    for raw_l in logs_list:
-        l = sanitize_doc(raw_l)
-        l_id = l["_id"]
-        if l_id not in seen_ids:
+    # Opt-in only: merging raw logs caused duplicate cards for every syslog/error alert
+    if include_error_logs:
+        logs_list = (
+            await logs_col.find(
+                {"level": {"$in": ["Error", "Critical", "High", "error", "critical", "high"]}}
+            )
+            .sort("timestamp", -1)
+            .to_list(length=100)
+        )
+        for raw_l in logs_list:
+            l = sanitize_doc(raw_l)
+            if l["_id"] in seen_ids:
+                continue
             if not l.get("title"):
                 l["title"] = l.get("log_name", "Critical Security Event")
             if not l.get("severity"):
@@ -76,10 +86,9 @@ async def get_all_alerts(user=Depends(get_current_user)):
             if "acknowledged" not in l:
                 l["acknowledged"] = False
             formatted_alerts.append(l)
-            seen_ids.add(l_id)
+            seen_ids.add(l["_id"])
 
     formatted_alerts.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
-
     return {"alerts": formatted_alerts}
 
 
@@ -90,6 +99,13 @@ async def acknowledge_alert(
 ):
     alerts_col, logs_col = get_collections()
     admin_name = admin.get("username", "admin")
+    ack_update = {
+        "$set": {
+            "acknowledged": True,
+            "acknowledged_by": admin_name,
+            "acknowledged_at": datetime.now(timezone.utc).isoformat(),
+        }
+    }
 
     await record_audit_log(
         user=admin_name,
@@ -104,12 +120,12 @@ async def acknowledge_alert(
         except Exception:
             query = {"_id": alert_id}
 
-        res1 = await alerts_col.update_one(query, {"$set": {"acknowledged": True}})
-        res2 = await logs_col.update_one(query, {"$set": {"acknowledged": True}})
+        res1 = await alerts_col.update_one(query, ack_update)
+        res2 = await logs_col.update_one(query, ack_update) if res1.matched_count == 0 else None
 
-        if res1.matched_count == 0 and res2.matched_count == 0:
-            await alerts_col.update_one({"_id": alert_id}, {"$set": {"acknowledged": True}})
-            await logs_col.update_one({"_id": alert_id}, {"$set": {"acknowledged": True}})
+        if res1.matched_count == 0 and (res2 is None or res2.matched_count == 0):
+            await alerts_col.update_one({"_id": alert_id}, ack_update)
+            await logs_col.update_one({"_id": alert_id}, ack_update)
 
         return {"message": "Alert acknowledged"}
     except Exception as e:

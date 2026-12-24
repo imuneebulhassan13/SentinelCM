@@ -8,6 +8,7 @@ from bson import ObjectId
 from app.api.routes.websocket import manager
 from app.core.logger import logger
 from app.models.agent import get_agent_collection
+from app.services.notification_service import schedule_alert_notification
 
 CACHE_TTL_SECONDS = 30.0
 
@@ -315,6 +316,12 @@ async def evaluate_correlation_rules(log: Any) -> Dict[str, Any]:
             await manager.broadcast({"event_type": "NEW_ALERT", "data": ws_payload})
         except Exception as ws_err:
             logger.warning(f"[Correlation WS Error] {ws_err}")
+
+        # Non-blocking SMTP / Webhook dispatch with MITRE context
+        try:
+            schedule_alert_notification(ws_payload)
+        except Exception as notify_err:
+            logger.warning(f"[Correlation Notify Error] {notify_err}")
 
         triggered.append(rule_name)
         if threshold == 1 and severity in ("High", "Critical"):

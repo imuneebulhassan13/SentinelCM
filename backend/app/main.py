@@ -14,10 +14,12 @@ from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.fim import router as fim_router
 from app.api.routes.log import router as log_router
 from app.api.routes.rules import router as rules_router
+from app.api.routes.system import router as system_router
 from app.api.routes.websocket import router as ws_router
 from app.core.config import settings
 from app.core.logger import logger
 from app.db.database import close_mongo_connection, connect_to_mongo
+from app.services.archive_service import start_archive_scheduler, stop_archive_scheduler
 from app.services.correlation_service import reload_rules_cache, seed_default_rules
 from app.services.monitor_service import monitor_agents
 from app.services.syslog_service import start_syslog_server
@@ -25,7 +27,7 @@ from app.services.syslog_service import start_syslog_server
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("🚀 Starting SentinelCM Backend Engine...")
+    logger.info("Starting SentinelCM Backend Engine...")
 
     # 1. Connect to MongoDB Container Instance
     await connect_to_mongo()
@@ -34,24 +36,35 @@ async def lifespan(app: FastAPI):
     try:
         await seed_default_rules()
         cached = await reload_rules_cache()
-        logger.info(f"✅ Correlation Rule Engine initialized ({len(cached)} active rules).")
+        logger.info(f"[OK] Correlation Rule Engine initialized ({len(cached)} active rules).")
     except Exception as e:
-        logger.error(f"❌ Failed to initialize Correlation Rule Engine: {e}")
+        logger.error(f"[ERROR] Failed to initialize Correlation Rule Engine: {e}")
 
     # 3. Start UDP Syslog Server as a non-blocking background task
     syslog_transport = None
     try:
         syslog_transport = await start_syslog_server()
-        logger.info("✅ UDP Syslog Server background task initialized successfully.")
+        logger.info("[OK] UDP Syslog Server background task initialized successfully.")
     except Exception as e:
-        logger.error(f"❌ Failed to start UDP Syslog Server: {e}")
+        logger.error(f"[ERROR] Failed to start UDP Syslog Server: {e}")
 
     # 4. Start Agent Heartbeat & Offline Status Monitoring
     monitor_task = asyncio.create_task(monitor_agents())
 
+    # 5. Start Automated .json.gz Log Archive Scheduler
+    try:
+        start_archive_scheduler()
+    except Exception as e:
+        logger.error(f"[ERROR] Failed to start Log Archive Scheduler: {e}")
+
     yield
 
-    logger.info("🛑 Stopping SentinelCM Backend Engine...")
+    logger.info("Stopping SentinelCM Backend Engine...")
+
+    try:
+        stop_archive_scheduler()
+    except Exception as e:
+        logger.warning(f"[WARN] Error stopping Log Archive Scheduler: {e}")
 
     monitor_task.cancel()
     try:
@@ -61,7 +74,7 @@ async def lifespan(app: FastAPI):
 
     if syslog_transport:
         syslog_transport.close()
-        logger.info("🔌 UDP Syslog Server socket closed.")
+        logger.info("[STOP] UDP Syslog Server socket closed.")
 
     await close_mongo_connection()
 
@@ -78,7 +91,10 @@ app = FastAPI(
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    logger.error(f"Unhandled Exception on {request.method} {request.url.path}: {str(exc)}", exc_info=True)
+    logger.error(
+        f"Unhandled Exception on {request.method} {request.url.path}: {str(exc)}",
+        exc_info=True,
+    )
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content={
@@ -103,6 +119,7 @@ app.include_router(agent_router)
 app.include_router(log_router)
 app.include_router(alert_router)
 app.include_router(rules_router)
+app.include_router(system_router)
 app.include_router(dashboard_router)
 app.include_router(config_router)
 app.include_router(ws_router)

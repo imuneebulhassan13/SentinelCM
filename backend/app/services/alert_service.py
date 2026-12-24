@@ -1,8 +1,9 @@
-from datetime import datetime, timezone
+from datetime import datetime
 
 from app.api.routes.websocket import manager
 from app.models.alert import get_alert_collection
 from app.services.correlation_service import evaluate_correlation_rules, utc_iso
+from app.services.notification_service import schedule_alert_notification
 
 
 def _normalize_timestamp_iso(raw_ts) -> str:
@@ -28,7 +29,7 @@ async def create_alert_from_log(log):
     except Exception as corr_err:
         print(f"[Correlation Engine Error]: {corr_err}")
 
-    # Avoid duplicate generic card when a threshold=1 High/Critical rule already fired
+    # Avoid duplicate generic card/email when a threshold=1 High/Critical rule already fired
     if suppress_generic:
         return True
 
@@ -64,25 +65,28 @@ async def create_alert_from_log(log):
 
     inserted = await alerts.insert_one(alert)
 
+    ws_payload = {
+        "_id": str(inserted.inserted_id),
+        "agent_id": agent_id,
+        "alert_type": alert["alert_type"],
+        "severity": severity,
+        "title": alert["title"],
+        "message": message,
+        "source": source,
+        "event_id": event_id,
+        "timestamp": iso_timestamp,
+        "acknowledged": False,
+    }
+
     try:
-        await manager.broadcast(
-            {
-                "event_type": "NEW_ALERT",
-                "data": {
-                    "_id": str(inserted.inserted_id),
-                    "agent_id": agent_id,
-                    "alert_type": alert["alert_type"],
-                    "severity": severity,
-                    "title": alert["title"],
-                    "message": message,
-                    "source": source,
-                    "event_id": event_id,
-                    "timestamp": iso_timestamp,
-                    "acknowledged": False,
-                },
-            }
-        )
+        await manager.broadcast({"event_type": "NEW_ALERT", "data": ws_payload})
     except Exception as e:
         print(f"[Alert WS Error] {e}")
+
+    # Non-blocking SMTP / Webhook dispatch (High/Critical only, with cooldown)
+    try:
+        schedule_alert_notification(ws_payload)
+    except Exception as notify_err:
+        print(f"[Alert Notify Error] {notify_err}")
 
     return True

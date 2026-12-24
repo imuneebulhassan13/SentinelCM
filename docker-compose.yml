@@ -2,25 +2,64 @@ services:
   mongodb:
     image: mongo:latest
     container_name: sentinelcm-mongodb
+    restart: unless-stopped
     ports:
       - "27017:27017"
     volumes:
       - mongo_data:/data/db
 
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: sentinelcm-mailpit
+    restart: unless-stopped
+    ports:
+      - "1025:1025"   # SMTP listener (backend connects to mailpit:1025)
+      - "8025:8025"   # Web UI (http://localhost:8025)
+    environment:
+      MP_MAX_MESSAGES: 5000
+      MP_DATABASE: /data/mailpit.db
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+    volumes:
+      - mailpit_data:/data
+
   backend:
     build: ./backend
     container_name: sentinelcm-backend
+    restart: unless-stopped
     ports:
       - "8000:8000"
       - "5140:5140/udp"
     environment:
-      - MONGO_URL=mongodb://mongodb:27017
+      - MONGO_URI=${MONGO_URI:-mongodb://mongodb:27017}
+      - MONGO_URL=${MONGO_URL:-mongodb://mongodb:27017}
+      - DATABASE_NAME=${DATABASE_NAME:-sentinelcm}
+      - SMTP_ENABLED=${SMTP_ENABLED:-true}
+      - SMTP_HOST=${SMTP_HOST:-mailpit}
+      - SMTP_PORT=${SMTP_PORT:-1025}
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
+      - SMTP_FROM=${SMTP_FROM:-alerts@sentinelcm.local}
+      - SMTP_TO=${SMTP_TO:-soc-team@sentinelcm.local}
+      - SMTP_STARTTLS=${SMTP_STARTTLS:-false}
+      - SMTP_USE_TLS=${SMTP_USE_TLS:-false}
+      - ALERT_EMAIL_MIN_SEVERITY=${ALERT_EMAIL_MIN_SEVERITY:-High}
+      - ALERT_NOTIFY_COOLDOWN_SECONDS=${ALERT_NOTIFY_COOLDOWN_SECONDS:-60}
+      - WEBHOOK_URL=${WEBHOOK_URL:-}
+      - ARCHIVE_ENABLED=${ARCHIVE_ENABLED:-true}
+      - ARCHIVE_DIR=/app/archives
+      - ARCHIVE_RETENTION_DAYS=${ARCHIVE_RETENTION_DAYS:-7}
+      - ARCHIVE_INTERVAL_HOURS=${ARCHIVE_INTERVAL_HOURS:-24}
+    volumes:
+      - ./archives:/app/archives
     depends_on:
       - mongodb
+      - mailpit
 
   frontend:
     build: ./frontend
     container_name: sentinelcm-frontend
+    restart: unless-stopped
     ports:
       - "3000:3000"
     depends_on:
@@ -28,3 +67,4 @@ services:
 
 volumes:
   mongo_data:
+  mailpit_data:
