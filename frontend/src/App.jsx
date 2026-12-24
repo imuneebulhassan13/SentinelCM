@@ -16,6 +16,7 @@ import Login from './login.jsx'
 
 const API_URL = `http://${window.location.hostname}:8000`
 const WS_URL = `ws://${window.location.hostname}:8000/ws/events`
+const MAILPIT_URL = `http://${window.location.hostname}:8025`
 
 const SEVERITY_COLOR_MAP = {
   Error: '#ef4444',
@@ -78,6 +79,14 @@ const timeAgo = (dateString) => {
   const hrs = Math.floor(mins / 60)
   if (hrs < 24) return `${hrs}h ago`
   return `${Math.floor(hrs / 24)}d ago`
+}
+
+const formatBytes = (bytes) => {
+  const num = Number(bytes)
+  if (!Number.isFinite(num) || num < 0) return 'N/A'
+  if (num < 1024) return `${num} B`
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`
+  return `${(num / (1024 * 1024)).toFixed(2)} MB`
 }
 
 const getFimStatusBadge = (base) => {
@@ -148,6 +157,19 @@ function App() {
   const [ruleForm, setRuleForm] = useState(INITIAL_RULE_FORM)
   const [ruleFormError, setRuleFormError] = useState('')
   const [ruleSubmitting, setRuleSubmitting] = useState(false)
+
+  // System Operations (SMTP / Webhook / Log Archives) state
+  const [opsNotif, setOpsNotif] = useState(null)
+  const [opsScheduler, setOpsScheduler] = useState(null)
+  const [opsArchives, setOpsArchives] = useState([])
+  const [opsLoading, setOpsLoading] = useState(false)
+  const [opsTesting, setOpsTesting] = useState(false)
+  const [opsArchiving, setOpsArchiving] = useState(false)
+  const [opsDownloading, setOpsDownloading] = useState('')
+  const [opsNotice, setOpsNotice] = useState('')
+  const [opsError, setOpsError] = useState('')
+  const [archiveRetentionDays, setArchiveRetentionDays] = useState(7)
+  const [archiveDeleteDb, setArchiveDeleteDb] = useState(false)
 
   const [analytics, setAnalytics] = useState({
     total_logs: 0,
@@ -414,6 +436,35 @@ function App() {
     }
   }, [apiFetch])
 
+  const fetchOperations = useCallback(async () => {
+    setOpsLoading(true)
+    setOpsError('')
+    try {
+      const [notifRes, archRes] = await Promise.all([
+        apiFetch(`${API_URL}/system/notifications/status`),
+        apiFetch(`${API_URL}/system/archives`),
+      ])
+
+      if (notifRes.ok) {
+        setOpsNotif(await notifRes.json())
+      } else {
+        setOpsError(await extractErrorDetail(notifRes))
+      }
+
+      if (archRes.ok) {
+        const archData = await archRes.json()
+        setOpsScheduler(archData.scheduler || null)
+        setOpsArchives(archData.archives || [])
+      } else {
+        setOpsError(await extractErrorDetail(archRes))
+      }
+    } catch (err) {
+      setOpsError(err.message)
+    } finally {
+      setOpsLoading(false)
+    }
+  }, [apiFetch])
+
   useEffect(() => {
     if (!isAuthenticated || activePage !== 'dashboard') return
     fetchDashboard()
@@ -433,6 +484,11 @@ function App() {
     if (!isAuthenticated || activePage !== 'rules') return
     fetchRules()
   }, [isAuthenticated, activePage, fetchRules])
+
+  useEffect(() => {
+    if (!isAuthenticated || activePage !== 'operations') return
+    fetchOperations()
+  }, [isAuthenticated, activePage, fetchOperations])
 
   useEffect(() => {
     if (!isAuthenticated || activePage !== 'configuration') return
@@ -577,6 +633,116 @@ function App() {
     }
   }
 
+  const handleTestNotification = async () => {
+    setOpsTesting(true)
+    setOpsNotice('')
+    setOpsError('')
+    try {
+      const res = await apiFetch(`${API_URL}/system/notifications/test`, {
+        method: 'POST',
+      })
+      if (res.ok) {
+        const result = await res.json()
+        if (result.delivered) {
+          const smtpInfo =
+            result.smtp?.status === 'sent'
+              ? `SMTP sent via ${result.smtp.host}:${result.smtp.port}`
+              : `SMTP: ${result.smtp?.status || 'skipped'}`
+          const whInfo =
+            result.webhook?.status === 'sent'
+              ? ` · Webhook HTTP ${result.webhook.http_status}`
+              : ''
+          setOpsNotice(`Test notification delivered (${smtpInfo}${whInfo}). Check Mailpit UI to inspect HTML email.`)
+        } else {
+          const reason =
+            result.smtp?.error || result.webhook?.error || result.reason || 'No channel delivered.'
+          setOpsError(`Notification was not delivered: ${reason}`)
+        }
+      } else {
+        setOpsError(await extractErrorDetail(res))
+      }
+    } catch (err) {
+      setOpsError(err.message)
+    } finally {
+      setOpsTesting(false)
+    }
+  }
+
+  const handleRunArchive = async () => {
+    if (archiveDeleteDb) {
+      const confirmed = window.confirm(
+        'Archived logs will be permanently deleted from MongoDB after writing the .json.gz file. Continue?'
+      )
+      if (!confirmed) return
+    }
+
+    const parsedDays = parseInt(archiveRetentionDays, 10)
+    const retentionValue = Number.isNaN(parsedDays) ? 7 : Math.max(0, Math.min(3650, parsedDays))
+
+    setOpsArchiving(true)
+    setOpsNotice('')
+    setOpsError('')
+    try {
+      const res = await apiFetch(`${API_URL}/system/archives/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          retention_days: retentionValue,
+          delete_from_db: Boolean(archiveDeleteDb),
+        }),
+      })
+      if (res.ok) {
+        const result = await res.json()
+        if (result.status === 'archived') {
+          const savings = Math.round((1 - Number(result.compression_ratio || 1)) * 100)
+          setOpsNotice(
+            `Archived ${result.archived_count} log(s) to ${result.filename} ` +
+              `(${formatBytes(result.raw_bytes)} → ${formatBytes(result.compressed_bytes)}, ` +
+              `${savings}% saved, deleted=${result.deleted_count}).`
+          )
+        } else {
+          setOpsNotice(
+            `No logs older than ${result.retention_days} day(s) matched for archiving. (Tip: set Retention to 0 for demo copy.)`
+          )
+        }
+        fetchOperations()
+      } else {
+        setOpsError(await extractErrorDetail(res))
+      }
+    } catch (err) {
+      setOpsError(err.message)
+    } finally {
+      setOpsArchiving(false)
+    }
+  }
+
+  const handleDownloadArchive = async (filename) => {
+    setOpsDownloading(filename)
+    setOpsError('')
+    try {
+      const res = await apiFetch(
+        `${API_URL}/system/archives/${encodeURIComponent(filename)}/download`
+      )
+      if (!res.ok) {
+        setOpsError(await extractErrorDetail(res))
+        return
+      }
+      const blob = await res.blob()
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.setAttribute('href', url)
+      link.setAttribute('download', filename)
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      setOpsError(err.message)
+    } finally {
+      setOpsDownloading('')
+    }
+  }
+
   if (authChecking) {
     return (
       <div className="loading">
@@ -596,6 +762,13 @@ function App() {
       />
     )
   }
+
+  const headerTitle =
+    activePage === 'rules'
+      ? 'CORRELATION RULES'
+      : activePage === 'operations'
+      ? 'SYSTEM OPERATIONS'
+      : activePage.toUpperCase()
 
   return (
     <div className="app-layout">
@@ -651,6 +824,15 @@ function App() {
               <span className="nav-icon">◈</span> Configuration
             </button>
           </div>
+          <div className="nav-section">
+            <span className="nav-label">SYSTEM</span>
+            <button
+              className={`nav-item ${activePage === 'operations' ? 'active' : ''}`}
+              onClick={() => setActivePage('operations')}
+            >
+              <span className="nav-icon">⊞</span> Operations
+            </button>
+          </div>
         </nav>
 
         <div className="sidebar-footer">
@@ -670,6 +852,11 @@ function App() {
               setSelectedItem(null)
               setShowRuleModal(false)
               setRules([])
+              setOpsNotif(null)
+              setOpsScheduler(null)
+              setOpsArchives([])
+              setOpsNotice('')
+              setOpsError('')
               setIsAuthenticated(false)
             }}
           >
@@ -681,7 +868,7 @@ function App() {
       <div className="main-area">
         <header className="topbar">
           <div>
-            <h2>{activePage === 'rules' ? 'CORRELATION RULES' : activePage.toUpperCase()}</h2>
+            <h2>{headerTitle}</h2>
             <p>Centralized Security Information and Event Management</p>
           </div>
           <div className="system-status">
@@ -1165,6 +1352,235 @@ function App() {
                   )}
                 </div>
               </div>
+            </section>
+          )}
+
+          {activePage === 'operations' && (
+            <section className="ops-page">
+              <div className="page-header logs-header-flex">
+                <div>
+                  <h2>System Operations</h2>
+                  <p>Manage provider-agnostic SMTP/Webhook alerting and automated .json.gz log archiving</p>
+                </div>
+                <div className="header-actions">
+                  <button className="btn-refresh" onClick={fetchOperations}>Refresh</button>
+                  <a
+                    className="btn-mailpit"
+                    href={MAILPIT_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    Open Mailpit UI ↗
+                  </a>
+                </div>
+              </div>
+
+              {userRole !== 'admin' && (
+                <div className="status-banner">
+                  Read-only access — Admin role is required to send test notifications, trigger archives, or download files.
+                </div>
+              )}
+              {opsNotice && <div className="status-banner ops-notice-ok">{opsNotice}</div>}
+              {opsError && <div className="status-banner error-banner">{opsError}</div>}
+
+              {opsLoading && !opsNotif && !opsScheduler ? (
+                <div className="logs-panel logs-empty"><strong>Loading operations status...</strong></div>
+              ) : (
+                <>
+                  <div className="ops-grid">
+                    {/* Alerting Card */}
+                    <div className="panel ops-card">
+                      <div className="ops-card-head">
+                        <h3>Alerting (SMTP &amp; Webhook)</h3>
+                        <div className="alert-tags">
+                          <span className={`rule-state-pill ${opsNotif?.smtp_enabled ? 'on' : 'off'}`}>
+                            {opsNotif?.smtp_enabled ? 'SMTP ON' : 'SMTP OFF'}
+                          </span>
+                          <span className={`rule-state-pill ${opsNotif?.webhook_configured ? 'on' : 'off'}`}>
+                            {opsNotif?.webhook_configured ? 'WEBHOOK ON' : 'WEBHOOK OFF'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="ops-kv-list">
+                        <div className="ops-kv">
+                          <span>SMTP Server</span>
+                          <code className="rule-condition">
+                            {opsNotif?.smtp_host ? `${opsNotif.smtp_host}:${opsNotif.smtp_port}` : 'Not configured'}
+                          </code>
+                        </div>
+                        <div className="ops-kv">
+                          <span>Transport Security</span>
+                          <strong>
+                            {opsNotif?.smtp_use_tls
+                              ? 'Implicit TLS'
+                              : opsNotif?.smtp_starttls
+                              ? 'STARTTLS'
+                              : 'Plain (Local Relay)'}
+                          </strong>
+                        </div>
+                        <div className="ops-kv">
+                          <span>Auth</span>
+                          <strong>{opsNotif?.smtp_auth_configured ? 'Configured' : 'None (Open Relay)'}</strong>
+                        </div>
+                        <div className="ops-kv">
+                          <span>Sender</span>
+                          <span className="ops-val-mono">{opsNotif?.smtp_from || 'N/A'}</span>
+                        </div>
+                        <div className="ops-kv">
+                          <span>Recipients</span>
+                          <span className="ops-val-mono">
+                            {opsNotif?.smtp_to?.length ? opsNotif.smtp_to.join(', ') : 'None'}
+                          </span>
+                        </div>
+                        <div className="ops-kv">
+                          <span>Min Severity / Cooldown</span>
+                          <strong>
+                            {opsNotif?.min_severity || 'High'} · {opsNotif?.cooldown_seconds ?? 60}s
+                          </strong>
+                        </div>
+                      </div>
+
+                      {userRole === 'admin' && (
+                        <div className="ops-card-actions">
+                          <button
+                            className="btn-primary-rule"
+                            disabled={opsTesting}
+                            onClick={handleTestNotification}
+                          >
+                            {opsTesting ? 'Sending...' : 'Send Test Email'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Archive Scheduler Card */}
+                    <div className="panel ops-card">
+                      <div className="ops-card-head">
+                        <h3>Log Archive Scheduler (.json.gz)</h3>
+                        <span className={`rule-state-pill ${opsScheduler?.running ? 'on' : 'off'}`}>
+                          {opsScheduler?.running ? 'RUNNING' : 'STOPPED'}
+                        </span>
+                      </div>
+
+                      <div className="ops-kv-list">
+                        <div className="ops-kv">
+                          <span>Schedule Interval</span>
+                          <strong>Every {opsScheduler?.interval_hours ?? 24} hour(s)</strong>
+                        </div>
+                        <div className="ops-kv">
+                          <span>Default Retention</span>
+                          <strong>{opsScheduler?.retention_days ?? 7} day(s)</strong>
+                        </div>
+                        <div className="ops-kv">
+                          <span>Archive Directory</span>
+                          <code className="rule-condition">{opsScheduler?.archive_dir || '/app/archives'}</code>
+                        </div>
+                        <div className="ops-kv">
+                          <span>Next Scheduled Run</span>
+                          <span>
+                            {opsScheduler?.next_run_utc
+                              ? formatPST(opsScheduler.next_run_utc)
+                              : 'Not scheduled'}
+                          </span>
+                        </div>
+                        <div className="ops-kv">
+                          <span>Saved Archives</span>
+                          <strong>{opsArchives.length} file(s)</strong>
+                        </div>
+                      </div>
+
+                      {userRole === 'admin' && (
+                        <div className="ops-archive-controls">
+                          <div className="ops-control-row">
+                            <label className="ops-inline-field">
+                              <span>Retention (days)</span>
+                              <input
+                                type="number"
+                                min={0}
+                                max={3650}
+                                value={archiveRetentionDays}
+                                onChange={(e) => setArchiveRetentionDays(e.target.value)}
+                              />
+                            </label>
+                            <label className="ops-checkbox-label">
+                              <input
+                                type="checkbox"
+                                checked={archiveDeleteDb}
+                                onChange={(e) => setArchiveDeleteDb(e.target.checked)}
+                              />
+                              Delete archived logs from DB
+                            </label>
+                          </div>
+                          <button
+                            className="btn-export-csv"
+                            disabled={opsArchiving}
+                            onClick={handleRunArchive}
+                          >
+                            {opsArchiving ? 'Archiving...' : 'Run Archive Now'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Cold Archives Table */}
+                  <div className="panel ops-archives-panel">
+                    <div className="ops-card-head">
+                      <h3>Cold Archives (.json.gz)</h3>
+                      <span className="badge">{opsArchives.length} archive(s)</span>
+                    </div>
+
+                    <div className="ops-table-wrap">
+                      <div className="logs-table">
+                        <div className="logs-table-header ops-archives-grid">
+                          <span>Filename</span>
+                          <span>Size</span>
+                          <span>SHA-256 Checksum</span>
+                          <span>Created (PKT)</span>
+                          <span>Action</span>
+                        </div>
+                        {opsArchives.length === 0 ? (
+                          <div className="logs-empty ops-empty-sm">
+                            No compressed archives created yet. Run an archive above with Retention = 0 to test safely.
+                          </div>
+                        ) : (
+                          opsArchives.map((arch) => (
+                            <div className="logs-table-row ops-archives-grid" key={arch.filename}>
+                              <span className="log-agent" style={{ color: '#f1f5f9' }} title={arch.filename}>
+                                {arch.filename}
+                              </span>
+                              <span>
+                                <strong className="badge">{formatBytes(arch.size_bytes)}</strong>
+                              </span>
+                              <span className="log-agent" title={arch.sha256}>
+                                {arch.sha256 ? `${arch.sha256.slice(0, 18)}...` : 'N/A'}
+                              </span>
+                              <span className="cell-stack">
+                                <span className="log-timestamp">{formatPST(arch.modified_utc)}</span>
+                                <span className="cell-sub">{timeAgo(arch.modified_utc)}</span>
+                              </span>
+                              <span>
+                                {userRole === 'admin' ? (
+                                  <button
+                                    className="btn-resolve"
+                                    disabled={opsDownloading === arch.filename}
+                                    onClick={() => handleDownloadArchive(arch.filename)}
+                                  >
+                                    {opsDownloading === arch.filename ? 'Saving...' : 'Download'}
+                                  </button>
+                                ) : (
+                                  <span>—</span>
+                                )}
+                              </span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
             </section>
           )}
         </main>
