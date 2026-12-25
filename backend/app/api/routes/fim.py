@@ -1,4 +1,7 @@
+import re
 from datetime import datetime, timezone
+from types import SimpleNamespace
+
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.core.dependencies import get_current_user, require_admin
@@ -6,6 +9,8 @@ from app.db.database import get_database
 from app.models.alert import get_alert_collection
 from app.models.log import get_log_collection
 from app.services.audit_service import record_audit_log
+from app.services.correlation_service import evaluate_correlation_rules
+from app.services.notification_service import schedule_alert_notification
 
 router = APIRouter(prefix="/fim", tags=["FIM"])
 MAX_RESTORE_ATTEMPTS = 3
@@ -204,23 +209,10 @@ async def check_fim_integrity(payload: dict):
         },
     )
 
-    alerts = get_alert_collection()
-    alert_doc = {
-        "agent_id": agent_id,
-        "severity": "High",
-        "level": "Error",
-        "source": "FIM_INTEGRITY",
-        "title": f"FIM Drift Detected: {file_path}",
-        "log_name": "File Integrity Drift",
-        "message": (
-            f"SHA-256 mismatch on '{file_path}' (v{new_version}). "
-            f"Expected {baseline_hash[:12]}..., got {file_hash[:12]}..."
-        ),
-        "acknowledged": False,
-        "timestamp": now_str,
-    }
-    alert_res = await alerts.insert_one(alert_doc)
-    alert_doc["_id"] = str(alert_res.inserted_id)
+    drift_message = (
+        f"Unauthorized change detected in '{file_path}' (v{new_version}). "
+        f"Expected {baseline_hash[:12]}..., got {file_hash[:12]}..."
+    )
 
     logs = get_log_collection()
     log_doc = {
@@ -229,7 +221,7 @@ async def check_fim_integrity(payload: dict):
         "source": "FIM Engine",
         "level": "Error",
         "log_name": "File Integrity Drift",
-        "message": f"Unauthorized change detected in '{file_path}' (v{new_version})",
+        "message": drift_message,
         "timestamp": now_str,
     }
     log_res = await logs.insert_one(log_doc)
@@ -237,15 +229,69 @@ async def check_fim_integrity(payload: dict):
 
     try:
         from app.api.routes.websocket import manager
-        await manager.broadcast({"event_type": "NEW_ALERT", "data": alert_doc})
         await manager.broadcast({"event_type": "NEW_LOG", "data": log_doc})
     except Exception as ws_err:
-        print(f"[FIM WebSocket Error]: {ws_err}")
+        print(f"[FIM WebSocket Log Error]: {ws_err}")
+
+    # Run Correlation Rule Engine (fires T1565 alert + SMTP/Webhook for critical OS/auth files)
+    triggered_rules = []
+    suppress_generic = False
+    try:
+        log_obj = SimpleNamespace(
+            agent_id=agent_id,
+            event_id=9001,
+            source="FIM Engine",
+            level="Error",
+            log_name="File Integrity Drift",
+            message=drift_message,
+            timestamp=now_str,
+        )
+        corr = await evaluate_correlation_rules(log_obj)
+        triggered_rules = corr.get("triggered_rules", [])
+        suppress_generic = bool(corr.get("suppress_generic_alert", False))
+    except Exception as corr_err:
+        print(f"[FIM Correlation Engine Error]: {corr_err}")
+
+    # Create generic FIM alert + SMTP notification only when no Critical/High threshold=1 rule already fired
+    if not suppress_generic:
+        alerts = get_alert_collection()
+        alert_doc = {
+            "agent_id": agent_id,
+            "alert_type": "FIM Drift",
+            "severity": "High",
+            "level": "Error",
+            "source": "FIM_INTEGRITY",
+            "event_id": 9001,
+            "title": f"FIM Drift Detected: {file_path}",
+            "log_name": "File Integrity Drift",
+            "message": (
+                f"SHA-256 mismatch on '{file_path}' (v{new_version}). "
+                f"Expected {baseline_hash[:12]}..., got {file_hash[:12]}..."
+            ),
+            "mitre_id": "T1565",
+            "mitre_tactic": "Impact",
+            "acknowledged": False,
+            "timestamp": now_str,
+        }
+        alert_res = await alerts.insert_one(alert_doc)
+        alert_doc["_id"] = str(alert_res.inserted_id)
+
+        try:
+            from app.api.routes.websocket import manager
+            await manager.broadcast({"event_type": "NEW_ALERT", "data": alert_doc})
+        except Exception as ws_err:
+            print(f"[FIM WebSocket Alert Error]: {ws_err}")
+
+        try:
+            schedule_alert_notification(alert_doc)
+        except Exception as notify_err:
+            print(f"[FIM Notify Error]: {notify_err}")
 
     return {
         "status": "drift_detected",
         "drift": True,
         "version": new_version,
+        "correlated_rules": triggered_rules,
         "message": "Drift detected and alert triggered",
     }
 
@@ -293,13 +339,38 @@ async def restore_fim_baseline(payload: dict, admin=Depends(require_admin)):
         },
     )
 
+    path_pattern = (
+        re.escape(path_forward)
+        if path_forward == path_backward
+        else f"(?:{re.escape(path_forward)}|{re.escape(path_backward)})"
+    )
+    admin_name = admin.get("username", "admin")
+
+    # Resolve only open drift/missing alerts belonging to this specific agent & file
     alerts = get_alert_collection()
     await alerts.update_many(
-        {"agent_id": agent_id, "source": "FIM_INTEGRITY"},
-        {"$set": {"acknowledged": True, "resolved_at": now_str}},
+        {
+            "agent_id": agent_id,
+            "acknowledged": False,
+            "$or": [
+                {"source": "FIM_INTEGRITY", "title": {"$regex": path_pattern}},
+                {"source": "FIM_INTEGRITY", "message": {"$regex": path_pattern}},
+                {
+                    "alert_type": "Correlation Alert",
+                    "event_id": {"$in": [9001, 9003]},
+                    "message": {"$regex": path_pattern},
+                },
+            ],
+        },
+        {
+            "$set": {
+                "acknowledged": True,
+                "acknowledged_by": admin_name,
+                "resolved_at": now_str,
+            }
+        },
     )
 
-    admin_name = admin.get("username", "admin")
     logs = get_log_collection()
     log_doc = {
         "agent_id": agent_id,

@@ -49,11 +49,14 @@ DEFAULT_RULES: List[Dict[str, Any]] = [
     },
     {
         "name": "Critical System File Tampering (FIM)",
-        "description": "Triggers immediately when critical OS/auth files (hosts, passwd, shadow, sshd_config) change.",
+        "description": (
+            "Triggers immediately on Error-level FIM drift or deletion events (9001/9003) "
+            "for critical OS/auth files (hosts, passwd, shadow, sshd_config). Excludes restore/auto-heal logs (9002)."
+        ),
         "enabled": True,
         "severity": "Critical",
         "match_source": "FIM",
-        "match_level": None,
+        "match_level": "Error",
         "match_event_id": None,
         "keyword": "hosts, passwd, shadow, sshd_config",
         "threshold": 1,
@@ -128,29 +131,53 @@ def serialize_rule(doc: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def seed_default_rules() -> int:
-    """Seed built-in starter rules only when the collection is empty."""
+    """Seed built-in starter rules on empty DB and harden existing built-in FIM rule."""
     rules_col, _ = get_rule_collections()
     existing_count = await rules_col.count_documents({})
-    if existing_count > 0:
-        return 0
+    if existing_count == 0:
+        now_iso = utc_iso()
+        docs = []
+        for base in DEFAULT_RULES:
+            doc = dict(base)
+            doc.update(
+                {
+                    "trigger_count": 0,
+                    "last_triggered": None,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+            )
+            docs.append(doc)
 
-    now_iso = utc_iso()
-    docs = []
-    for base in DEFAULT_RULES:
-        doc = dict(base)
-        doc.update(
-            {
-                "trigger_count": 0,
-                "last_triggered": None,
-                "created_at": now_iso,
-                "updated_at": now_iso,
+        res = await rules_col.insert_many(docs)
+        logger.info(f"Seeded {len(res.inserted_ids)} default correlation rules.")
+        return len(res.inserted_ids)
+
+    # Idempotent migration: prevent built-in FIM rule from firing on Information-level restore/auto-heal logs (9002)
+    mig = await rules_col.update_one(
+        {
+            "is_builtin": True,
+            "name": "Critical System File Tampering (FIM)",
+            "$or": [
+                {"match_level": None},
+                {"match_level": ""},
+                {"match_level": {"$exists": False}},
+            ],
+        },
+        {
+            "$set": {
+                "match_level": "Error",
+                "description": (
+                    "Triggers immediately on Error-level FIM drift or deletion events (9001/9003) "
+                    "for critical OS/auth files (hosts, passwd, shadow, sshd_config). Excludes restore/auto-heal logs (9002)."
+                ),
+                "updated_at": utc_iso(),
             }
-        )
-        docs.append(doc)
-
-    res = await rules_col.insert_many(docs)
-    logger.info(f"Seeded {len(res.inserted_ids)} default correlation rules.")
-    return len(res.inserted_ids)
+        },
+    )
+    if mig.modified_count:
+        logger.info("Migrated built-in FIM rule to match_level='Error' (excludes restore/auto-heal 9002).")
+    return 0
 
 
 async def reload_rules_cache() -> List[Dict[str, Any]]:
