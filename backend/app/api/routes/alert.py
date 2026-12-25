@@ -44,10 +44,18 @@ async def get_all_alerts(
         default=False,
         description="Include raw Error/Critical log rows alongside dedicated alert documents",
     ),
+    open_only: bool = Query(
+        default=False,
+        description="Return only unacknowledged alerts",
+    ),
+    limit: int = Query(default=100, ge=1, le=500),
     user=Depends(get_current_user),
 ):
     alerts_col, logs_col = get_collections()
-    alerts_list = await alerts_col.find({}).sort("timestamp", -1).to_list(length=100)
+    query = {"acknowledged": {"$ne": True}} if open_only else {}
+
+    open_count = await alerts_col.count_documents({"acknowledged": {"$ne": True}})
+    alerts_list = await alerts_col.find(query).sort("timestamp", -1).to_list(length=limit)
 
     formatted_alerts = []
     seen_ids = set()
@@ -71,12 +79,13 @@ async def get_all_alerts(
 
     # Opt-in only: merging raw logs caused duplicate cards for every syslog/error alert
     if include_error_logs:
+        log_query = {"level": {"$in": ["Error", "Critical", "High", "error", "critical", "high"]}}
+        if open_only:
+            log_query["acknowledged"] = {"$ne": True}
         logs_list = (
-            await logs_col.find(
-                {"level": {"$in": ["Error", "Critical", "High", "error", "critical", "high"]}}
-            )
+            await logs_col.find(log_query)
             .sort("timestamp", -1)
-            .to_list(length=100)
+            .to_list(length=limit)
         )
         for raw_l in logs_list:
             l = sanitize_doc(raw_l)
@@ -96,7 +105,49 @@ async def get_all_alerts(
             seen_ids.add(l["_id"])
 
     formatted_alerts.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
-    return {"alerts": formatted_alerts}
+    return {"alerts": formatted_alerts, "open_count": open_count}
+
+
+@router.patch("/acknowledge-all")
+async def acknowledge_all_alerts(
+    agent_id: Optional[str] = Query(
+        default=None,
+        description="Optional agent_id to limit bulk acknowledgement to one endpoint",
+    ),
+    admin=Depends(require_admin),
+):
+    """Bulk-acknowledge all open alerts (or all open alerts for a single agent)."""
+    alerts_col, _ = get_collections()
+    admin_name = admin.get("username", "admin")
+
+    match_query = {"acknowledged": {"$ne": True}}
+    if agent_id and agent_id.strip():
+        match_query["agent_id"] = agent_id.strip()
+
+    res = await alerts_col.update_many(
+        match_query,
+        {
+            "$set": {
+                "acknowledged": True,
+                "acknowledged_by": admin_name,
+                "acknowledged_at": datetime.now(timezone.utc).isoformat(),
+            }
+        },
+    )
+
+    scope = f"agent:{agent_id.strip()}" if agent_id and agent_id.strip() else "all-alerts"
+    await record_audit_log(
+        user=admin_name,
+        action="ALERT_ACKNOWLEDGE_ALL",
+        resource=scope,
+        details=f"Bulk acknowledged {res.modified_count} open alert(s) (scope={scope})",
+    )
+
+    return {
+        "message": f"Acknowledged {res.modified_count} open alert(s)",
+        "matched_count": res.matched_count,
+        "modified_count": res.modified_count,
+    }
 
 
 @router.post("/{alert_id}/summary")

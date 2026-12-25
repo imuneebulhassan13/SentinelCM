@@ -13,6 +13,8 @@ import {
 } from 'recharts'
 import './App.css'
 import Login from './login.jsx'
+import { ThreatScoreBadge, FleetRiskPanel } from './components/ThreatScoreBadge.jsx'
+import IncidentSummaryModal from './components/IncidentSummaryModal.jsx'
 
 const API_URL = `http://${window.location.hostname}:8000`
 const WS_URL = `ws://${window.location.hostname}:8000/ws/events`
@@ -143,9 +145,13 @@ function App() {
   const [logSource, setLogSource] = useState('all')
 
   const [alerts, setAlerts] = useState([])
+  const [openAlertsCount, setOpenAlertsCount] = useState(null)
+  const [alertsNotice, setAlertsNotice] = useState('')
+  const [alertsError, setAlertsError] = useState('')
   const [agents, setAgents] = useState([])
   const [baselines, setBaselines] = useState([])
   const [selectedItem, setSelectedItem] = useState(null)
+  const [summaryAlert, setSummaryAlert] = useState(null)
 
   // Correlation Rules state
   const [rules, setRules] = useState([])
@@ -190,6 +196,17 @@ function App() {
     }
     return map
   }, [agents])
+
+  const enrichedSecurity = useMemo(() => {
+    if (!data?.security) return null
+    const top = Array.isArray(data.security.top_risk_agents)
+      ? data.security.top_risk_agents.map((ag) => ({
+          ...ag,
+          score_breakdown: ag.score_breakdown || agentsMap[ag.agent_id]?.score_breakdown,
+        }))
+      : []
+    return { ...data.security, top_risk_agents: top }
+  }, [data, agentsMap])
 
   const getAgentLabel = (agentId) => {
     if (!agentId) return { name: 'N/A', sub: '' }
@@ -284,15 +301,19 @@ function App() {
   useEffect(() => {
     const onKeyDown = (e) => {
       if (e.key === 'Escape') {
+        if (summaryAlert) {
+          setSummaryAlert(null)
+          return
+        }
         setSelectedItem(null)
         setShowRuleModal(false)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [summaryAlert])
 
-  // Keep agents loaded globally so Logs / Alerts / FIM show real Hostnames
+  // Keep agents loaded globally so Logs / Alerts / FIM / Dashboard show real Hostnames & Threat Scores
   const fetchAgents = useCallback(async () => {
     try {
       const res = await apiFetch(`${API_URL}/agents/`)
@@ -399,6 +420,9 @@ function App() {
       if (res.ok) {
         const result = await res.json()
         setAlerts(result.alerts || result || [])
+        if (typeof result.open_count === 'number') {
+          setOpenAlertsCount(result.open_count)
+        }
       }
     } catch (e) {
       console.error(e)
@@ -514,6 +538,69 @@ function App() {
       }
     } catch (err) {
       setStatusNotice(`Restore error: ${err.message}`)
+    }
+  }
+
+  const handleAcknowledgeAlert = async (e, alert) => {
+    e.stopPropagation()
+    const alertId = alert?._id || alert?.id
+    if (!alertId) return
+
+    setAlertsNotice('')
+    setAlertsError('')
+    try {
+      const res = await apiFetch(`${API_URL}/alerts/${encodeURIComponent(alertId)}/acknowledge`, {
+        method: 'PATCH',
+      })
+      if (res.ok) {
+        setAlertsNotice(`Alert acknowledged: "${alert.title || alert.log_name || alertId}"`)
+        setAlerts((prev) =>
+          prev.map((a) => (a._id === alertId ? { ...a, acknowledged: true } : a))
+        )
+        setSelectedItem((prev) =>
+          prev?.type === 'alert' && prev.data?._id === alertId
+            ? { ...prev, data: { ...prev.data, acknowledged: true } }
+            : prev
+        )
+        fetchAlerts()
+        fetchAgents()
+      } else {
+        setAlertsError(await extractErrorDetail(res))
+      }
+    } catch (err) {
+      setAlertsError(err.message)
+    }
+  }
+
+  const handleAcknowledgeAllAlerts = async () => {
+    const confirmed = window.confirm(
+      'Acknowledge ALL open security alerts across all endpoints? (Records stay in DB for audit.)'
+    )
+    if (!confirmed) return
+
+    setAlertsNotice('')
+    setAlertsError('')
+    try {
+      const res = await apiFetch(`${API_URL}/alerts/acknowledge-all`, {
+        method: 'PATCH',
+      })
+      if (res.ok) {
+        const result = await res.json()
+        setAlertsNotice(`Acknowledged ${result.modified_count ?? 0} open alert(s).`)
+        setAlerts((prev) => prev.map((a) => ({ ...a, acknowledged: true })))
+        setOpenAlertsCount(0)
+        setSelectedItem((prev) =>
+          prev?.type === 'alert'
+            ? { ...prev, data: { ...prev.data, acknowledged: true } }
+            : prev
+        )
+        fetchAlerts()
+        fetchAgents()
+      } else {
+        setAlertsError(await extractErrorDetail(res))
+      }
+    } catch (err) {
+      setAlertsError(err.message)
     }
   }
 
@@ -850,6 +937,10 @@ function App() {
               setCurrentUser(null)
               setUserRole('analyst')
               setSelectedItem(null)
+              setSummaryAlert(null)
+              setOpenAlertsCount(null)
+              setAlertsNotice('')
+              setAlertsError('')
               setShowRuleModal(false)
               setRules([])
               setOpsNotif(null)
@@ -894,6 +985,15 @@ function App() {
                     <div className="card"><span>Warning Logs</span><strong>{data.logs?.warning || 0}</strong></div>
                     <div className="card"><span>Information Logs</span><strong>{data.logs?.information || 0}</strong></div>
                   </section>
+
+                  <FleetRiskPanel
+                    security={enrichedSecurity}
+                    onSelectAgent={(ag) => {
+                      const fullAgent = agentsMap[ag.agent_id] || ag
+                      setActivePage('agents')
+                      setSelectedItem({ type: 'agent', data: fullAgent })
+                    }}
+                  />
 
                   <div className="charts-grid">
                     <div className="panel chart-panel">
@@ -1036,13 +1136,33 @@ function App() {
 
           {activePage === 'alerts' && (
             <div className="content-area">
-              <div className="page-header">
+              <div className="page-header logs-header-flex">
                 <div>
-                  <h2>Security Alerts</h2>
-                  <p>Click any alert card to view complete details and raw payload</p>
+                  <h2>
+                    Security Alerts
+                    {typeof openAlertsCount === 'number' && (
+                      <span className="badge" style={{ marginLeft: 10, verticalAlign: 'middle' }}>
+                        {openAlertsCount.toLocaleString()} Open
+                      </span>
+                    )}
+                  </h2>
+                  <p>Showing latest 100 alerts · Click any card for raw payload or generate a MITRE incident playbook</p>
                 </div>
-                <button className="btn-refresh" onClick={fetchAlerts}>Refresh</button>
+                <div className="header-actions">
+                  <button className="btn-refresh" onClick={fetchAlerts}>Refresh</button>
+                  {userRole === 'admin' && (
+                    <button
+                      type="button"
+                      className="btn-resolve"
+                      onClick={handleAcknowledgeAllAlerts}
+                    >
+                      Acknowledge All
+                    </button>
+                  )}
+                </div>
               </div>
+              {alertsNotice && <div className="status-banner ops-notice-ok">{alertsNotice}</div>}
+              {alertsError && <div className="status-banner error-banner">{alertsError}</div>}
               <div className="alerts-container">
                 {alerts.length === 0 ? (
                   <div className="logs-panel logs-empty">No security alerts triggered.</div>
@@ -1051,6 +1171,7 @@ function App() {
                     const sevRaw = String(alert.severity || alert.level || 'Warning')
                     const isHigh = ['error', 'critical', 'high'].includes(sevRaw.toLowerCase())
                     const ag = getAgentLabel(alert.agent_id)
+                    const hasId = Boolean(alert._id || alert.id)
                     return (
                       <div
                         key={alert._id || idx}
@@ -1078,6 +1199,14 @@ function App() {
                                 {alert.matched_count}x / {alert.window_seconds || 60}s
                               </span>
                             ) : null}
+                            {alert.repeat_count > 1 ? (
+                              <span
+                                className="badge"
+                                title={`Rolled up within cooldown window · Last seen: ${formatPST(alert.last_seen || alert.timestamp)}`}
+                              >
+                                {alert.repeat_count}x repeated
+                              </span>
+                            ) : null}
                             <span className="badge">{alert.source || 'FIM'}</span>
                             <span className="badge">{ag.name}</span>
                             {alert.acknowledged && <span className="status-resolved">✓ Resolved</span>}
@@ -1088,6 +1217,30 @@ function App() {
                         </div>
                         <h4 className="alert-title-text">{alert.title || alert.log_name}</h4>
                         <p className="alert-msg-text">{alert.message}</p>
+
+                        {hasId && (
+                          <div className="alert-card-actions">
+                            <button
+                              type="button"
+                              className="incident-summary-btn"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setSummaryAlert(alert)
+                              }}
+                            >
+                              {alert.ai_summary ? 'View Summary' : 'Generate Summary'}
+                            </button>
+                            {userRole === 'admin' && !alert.acknowledged && (
+                              <button
+                                type="button"
+                                className="btn-resolve"
+                                onClick={(e) => handleAcknowledgeAlert(e, alert)}
+                              >
+                                Acknowledge
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )
                   })
@@ -1223,18 +1376,19 @@ function App() {
               <div className="page-header">
                 <div>
                   <h2>Monitored Agents</h2>
-                  <p>Click any agent row to inspect full Agent ID, OS version, and heartbeat details</p>
+                  <p>Hover any Threat Score badge for breakdown, or click a row for full endpoint details</p>
                 </div>
                 <button className="btn-refresh" onClick={fetchAgents}>Refresh</button>
               </div>
               <div className="logs-panel">
                 <div className="logs-table">
-                  <div className="logs-table-header agents-table-grid">
+                  <div className="logs-table-header agents-table-grid-scored">
                     <span>Agent ID</span>
                     <span>Hostname</span>
                     <span>IP Address</span>
                     <span>OS</span>
                     <span>Status</span>
+                    <span>Threat Score</span>
                     <span>Last Heartbeat</span>
                   </div>
                   {agents.length === 0 ? (
@@ -1244,7 +1398,7 @@ function App() {
                       const isOnline = (ag.status || '').toLowerCase() === 'online'
                       return (
                         <div
-                          className="logs-table-row agents-table-grid clickable"
+                          className="logs-table-row agents-table-grid-scored clickable"
                           key={ag._id || idx}
                           onClick={() => setSelectedItem({ type: 'agent', data: ag })}
                         >
@@ -1260,6 +1414,13 @@ function App() {
                             <strong className={`level-badge level-${isOnline ? 'online' : 'offline'}`}>
                               {ag.status || 'unknown'}
                             </strong>
+                          </span>
+                          <span>
+                            <ThreatScoreBadge
+                              score={ag.threat_score}
+                              riskLevel={ag.risk_level}
+                              breakdown={ag.score_breakdown}
+                            />
                           </span>
                           <span className="cell-stack">
                             <span className="log-timestamp">{formatPST(ag.last_heartbeat || ag.timestamp)}</span>
@@ -1850,6 +2011,14 @@ function App() {
                     </span>
                   </div>
                 )}
+                {selectedItem.data.repeat_count > 1 && (
+                  <div className="detail-field">
+                    <label>Repeated Count</label>
+                    <span>
+                      {selectedItem.data.repeat_count}x (Last seen: {formatPST(selectedItem.data.last_seen || selectedItem.data.timestamp)})
+                    </span>
+                  </div>
+                )}
                 {selectedItem.data.source && (
                   <div className="detail-field">
                     <label>Source</label>
@@ -1888,6 +2057,58 @@ function App() {
                 )}
               </div>
 
+              {selectedItem.type === 'agent' && (
+                <div className="detail-breakdown-box">
+                  <div className="detail-breakdown-row">
+                    <span className="detail-section-label" style={{ margin: 0 }}>Dynamic Threat Score</span>
+                    <ThreatScoreBadge
+                      score={selectedItem.data.threat_score}
+                      riskLevel={selectedItem.data.risk_level}
+                      breakdown={selectedItem.data.score_breakdown}
+                    />
+                  </div>
+                  {selectedItem.data.score_breakdown && (
+                    <div className="detail-breakdown-chips">
+                      <span className="summary-ioc-chip">
+                        Alerts: +{selectedItem.data.score_breakdown.alert_points ?? 0} ({selectedItem.data.score_breakdown.open_alerts ?? 0} open)
+                      </span>
+                      <span className="summary-ioc-chip">
+                        FIM Drifts: +{selectedItem.data.score_breakdown.fim_drift_points ?? 0} ({selectedItem.data.score_breakdown.active_fim_drifts ?? 0})
+                      </span>
+                      <span className="summary-ioc-chip">
+                        Multi-stage: +{selectedItem.data.score_breakdown.multi_stage_bonus ?? 0}
+                      </span>
+                      {selectedItem.data.score_breakdown.mitre_techniques?.length > 0 && (
+                        <span className="summary-ioc-chip">
+                          MITRE: {selectedItem.data.score_breakdown.mitre_techniques.join(', ')}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {selectedItem.type === 'alert' && (selectedItem.data._id || selectedItem.data.id) && (
+                <div className="detail-modal-toolbar">
+                  <button
+                    type="button"
+                    className="incident-summary-btn"
+                    onClick={() => setSummaryAlert(selectedItem.data)}
+                  >
+                    {selectedItem.data.ai_summary ? 'View Incident Summary' : 'Generate Incident Summary'}
+                  </button>
+                  {userRole === 'admin' && !selectedItem.data.acknowledged && (
+                    <button
+                      type="button"
+                      className="btn-resolve"
+                      onClick={(e) => handleAcknowledgeAlert(e, selectedItem.data)}
+                    >
+                      Acknowledge Alert
+                    </button>
+                  )}
+                </div>
+              )}
+
               {selectedItem.data.message && (
                 <div>
                   <span className="detail-section-label">Full Message</span>
@@ -1902,6 +2123,16 @@ function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Incident Summary Playbook / LLM Modal */}
+      {summaryAlert && (
+        <IncidentSummaryModal
+          alert={summaryAlert}
+          apiFetch={apiFetch}
+          apiUrl={API_URL}
+          onClose={() => setSummaryAlert(null)}
+        />
       )}
     </div>
   )
