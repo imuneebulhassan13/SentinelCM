@@ -176,8 +176,10 @@ export default function DashboardView({
     return Math.round(sum / source.length)
   }, [sec, topRiskAgents, agents])
 
-  const criticalOpen = Number(sec.critical_open ?? sec.critical_alerts ?? sec.open_critical ?? 0)
-  const highOpen = Number(sec.high_open ?? sec.high_alerts ?? sec.open_high ?? 0)
+  const criticalOpen = Number(
+  sec.critical_open_alerts ?? sec.critical_open ?? sec.critical_alerts ?? sec.open_critical ?? 0)
+const highOpen = Number(
+  sec.high_open_alerts ?? sec.high_open ?? sec.high_alerts ?? sec.open_high ?? 0)
   const openAlerts = Number(
     sec.open_alerts ?? sec.total_open_alerts ?? openAlertsCount ?? criticalOpen + highOpen
   )

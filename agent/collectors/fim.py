@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from core.api import post
 
 BASELINE_CACHE = {}
-ALERTED_DRIFTS = set()
+ALERTED_DRIFTS = {}
 MAX_CONTENT_BACKUP_BYTES = 256 * 1024  # 256 KB max
 IGNORED_DIRS = {"__pycache__", ".git", ".venv", "venv", "node_modules"}
 IGNORED_EXTS = {".pyc", ".pyo", ".tmp"}
@@ -130,7 +130,7 @@ def scan_and_send_fim(agent_id, monitored_directories):
 
                         if confirm and confirm.get("status") == "restored":
                             BASELINE_CACHE[file_path] = base64.b64encode(raw_bytes).decode("ascii")
-                            ALERTED_DRIFTS.discard(file_path)
+                            ALERTED_DRIFTS.pop(file_path, None)
                             print(f"[FIM AUTO-HEAL] Restored and synced: {file_path}")
 
                             post(
@@ -154,8 +154,11 @@ def scan_and_send_fim(agent_id, monitored_directories):
 
                 # 3. Drift Detection (Backend already writes Alert + Log)
                 if is_drifted:
-                    if file_path not in ALERTED_DRIFTS:
-                        print(f"[FIM DRIFT DETECTED] {file_path}")
-                        ALERTED_DRIFTS.add(file_path)
+                    if ALERTED_DRIFTS.get(file_path) != file_hash:
+                        print(
+                            f"\n[FIM DRIFT DETECTED] {file_path} (sha256: {file_hash[:12]}...)",
+                            flush=True,
+                        )
+                        ALERTED_DRIFTS[file_path] = file_hash
                 else:
-                    ALERTED_DRIFTS.discard(file_path)
+                    ALERTED_DRIFTS.pop(file_path, None)
