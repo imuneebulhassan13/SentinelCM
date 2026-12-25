@@ -2,12 +2,15 @@ from datetime import datetime, timezone
 from typing import Optional
 import uuid
 
-from fastapi import APIRouter, HTTPException, Header
+from fastapi import APIRouter, Depends, HTTPException, Header
 from pydantic import BaseModel
 
-from app.models.agent import get_agent_collection
-from fastapi import APIRouter, Depends, HTTPException, Header
 from app.core.dependencies import get_current_user
+from app.models.agent import get_agent_collection
+from app.services.threat_score_service import (
+    compute_agent_threat_profile,
+    compute_fleet_threat_scores,
+)
 
 router = APIRouter(prefix="/agents", tags=["Agents"])
 
@@ -79,26 +82,40 @@ class HeartbeatRequest(BaseModel):
 
 @router.get("/")
 @router.get("")
-async def get_all_agents(x_user_role: Optional[str] = Header(None),
-                         user=Depends(get_current_user)):
-    """Retrieve all registered endpoint agents."""
+async def get_all_agents(
+    x_user_role: Optional[str] = Header(None),
+    user=Depends(get_current_user),
+):
+    """Retrieve all registered endpoint agents enriched with dynamic threat scores."""
     agents_col = get_agent_collection()
     agents = await agents_col.find({}).to_list(length=100)
 
+    agent_ids = [str(ag.get("agent_id", "")) for ag in agents if ag.get("agent_id")]
+    threat_data = await compute_fleet_threat_scores(agent_ids)
+    profiles = threat_data["profiles"]
+
     formatted_agents = []
     for ag in agents:
+        aid = ag.get("agent_id", "Unknown")
+        profile = profiles.get(
+            aid,
+            {"threat_score": 0, "risk_level": "Low", "score_breakdown": {}},
+        )
         formatted_agents.append({
             "_id": str(ag.get("_id", "")),
-            "agent_id": ag.get("agent_id", "Unknown"),
+            "agent_id": aid,
             "hostname": ag.get("hostname") or ag.get("host") or "Windows-Host",
             "ip_address": ag.get("ip_address") or ag.get("ip") or "127.0.0.1",
             "os": ag.get("os") or ag.get("operating_system") or "Windows",
             "agent_version": ag.get("agent_version", "1.0.0"),
             "status": ag.get("status", "offline"),
             "last_heartbeat": _latest_timestamp(ag),
+            "threat_score": profile["threat_score"],
+            "risk_level": profile["risk_level"],
+            "score_breakdown": profile["score_breakdown"],
         })
 
-    return {"agents": formatted_agents}
+    return {"agents": formatted_agents, "fleet_risk": threat_data["fleet"]}
 
 
 @router.post("/register")
@@ -137,7 +154,11 @@ async def register_agent(payload: RegisterAgentRequest):
             "message": "Agent re-registered successfully",
         }
 
-    new_agent_id = incoming_id if (_is_valid_agent_id(incoming_id) and _is_valid_uuid(incoming_id)) else str(uuid.uuid4())
+    new_agent_id = (
+        incoming_id
+        if (_is_valid_agent_id(incoming_id) and _is_valid_uuid(incoming_id))
+        else str(uuid.uuid4())
+    )
 
     agent_doc = {
         "agent_id": new_agent_id,
@@ -196,14 +217,15 @@ async def receive_heartbeat(payload: HeartbeatRequest):
 
 
 @router.get("/{agent_id}")
-async def get_agent_by_id(agent_id: str , user=Depends(get_current_user)):
-    """Get details for a specific agent by UUID."""
+async def get_agent_by_id(agent_id: str, user=Depends(get_current_user)):
+    """Get details for a specific agent by UUID including its live threat score."""
     agents_col = get_agent_collection()
     agent = await agents_col.find_one({"agent_id": agent_id})
 
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
 
+    profile = await compute_agent_threat_profile(agent_id)
     agent["_id"] = str(agent["_id"])
     agent["last_heartbeat"] = _to_iso_utc(
         agent.get("last_heartbeat")
@@ -211,4 +233,7 @@ async def get_agent_by_id(agent_id: str , user=Depends(get_current_user)):
         or agent.get("updated_at")
         or agent.get("timestamp")
     )
+    agent["threat_score"] = profile["threat_score"]
+    agent["risk_level"] = profile["risk_level"]
+    agent["score_breakdown"] = profile["score_breakdown"]
     return agent

@@ -1,13 +1,20 @@
 from datetime import datetime, timezone
+from typing import Optional
 
 from bson import ObjectId
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from pydantic import BaseModel
 
 from app.core.dependencies import get_current_user, require_admin
 from app.models.agent import get_agent_collection
 from app.services.audit_service import record_audit_log
+from app.services.summarizer_service import generate_incident_summary
 
 router = APIRouter(prefix="/alerts", tags=["Alerts"])
+
+
+class AlertSummaryRequest(BaseModel):
+    refresh: bool = False
 
 
 def get_collections():
@@ -90,6 +97,21 @@ async def get_all_alerts(
 
     formatted_alerts.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
     return {"alerts": formatted_alerts}
+
+
+@router.post("/{alert_id}/summary")
+async def summarize_alert(
+    alert_id: str,
+    refresh: bool = Query(default=False, description="Bypass cached summary and regenerate"),
+    payload: Optional[AlertSummaryRequest] = Body(default=None),
+    user=Depends(get_current_user),
+):
+    """Generate (or return cached) incident summary using MITRE playbooks or optional LLM."""
+    force_refresh = bool(refresh or (payload and payload.refresh))
+    summary = await generate_incident_summary(alert_id, refresh=force_refresh)
+    if not summary:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    return summary
 
 
 @router.patch("/{alert_id}/acknowledge")

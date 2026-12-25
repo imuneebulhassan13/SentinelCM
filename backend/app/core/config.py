@@ -65,5 +65,15 @@ class Settings:
     ARCHIVE_RETENTION_DAYS = _env_int("ARCHIVE_RETENTION_DAYS", 7)
     ARCHIVE_INTERVAL_HOURS = _env_int("ARCHIVE_INTERVAL_HOURS", 24)
 
+    # Dynamic Threat Score window (full weight inside window, decayed afterward)
+    THREAT_SCORE_WINDOW_HOURS = _env_int("THREAT_SCORE_WINDOW_HOURS", 24)
+
+    # Optional OpenAI-compatible Incident Summarizer (OpenAI / Groq / OpenRouter / Ollama)
+    AI_SUMMARY_ENABLED = _env_bool("AI_SUMMARY_ENABLED", False)
+    OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+    OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip()
+    OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+    AI_SUMMARY_TIMEOUT_SECONDS = _env_int("AI_SUMMARY_TIMEOUT_SECONDS", 12)
+
 
 settings = Settings()
