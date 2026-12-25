@@ -1,38 +1,13 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
-import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  Cell,
-  Legend,
-  Bar,
-  BarChart,
-  Pie,
-  PieChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts'
 import './App.css'
 import Login from './login.jsx'
-import { ThreatScoreBadge, FleetRiskPanel } from './components/ThreatScoreBadge.jsx'
+import { ThreatScoreBadge } from './components/ThreatScoreBadge.jsx'
 import IncidentSummaryModal from './components/IncidentSummaryModal.jsx'
+import DashboardView from './components/DashboardView.jsx'
 
 const API_URL = `http://${window.location.hostname}:8000`
 const WS_URL = `ws://${window.location.hostname}:8000/ws/events`
 const MAILPIT_URL = `http://${window.location.hostname}:8025`
-
-const SEVERITY_COLOR_MAP = {
-  Error: '#ef4444',
-  CRITICAL: '#ef4444',
-  ERROR: '#ef4444',
-  Warning: '#f59e0b',
-  WARNING: '#f59e0b',
-  Information: '#3b82f6',
-  INFORMATION: '#3b82f6',
-  Info: '#10b981',
-}
 
 const INITIAL_RULE_FORM = {
   name: '',
@@ -1097,127 +1072,23 @@ function App() {
                 <div className="logs-panel logs-empty">Loading dashboard metrics...</div>
               )}
               {data && (
-                <>
-                  <section className="stats-grid">
-                    <div className="card"><span>Total Agents</span><strong>{data.agents?.total || 0}</strong></div>
-                    <div className="card"><span>Online Agents</span><strong>{data.agents?.online || 0}</strong></div>
-                    <div className="card"><span>Offline Agents</span><strong>{data.agents?.offline || 0}</strong></div>
-                    <div className="card"><span>Total Logs</span><strong>{data.logs?.total || 0}</strong></div>
-                    <div className="card"><span>Error Logs</span><strong>{data.logs?.error || 0}</strong></div>
-                    <div className="card"><span>Warning Logs</span><strong>{data.logs?.warning || 0}</strong></div>
-                    <div className="card"><span>Information Logs</span><strong>{data.logs?.information || 0}</strong></div>
-                  </section>
-
-                  <FleetRiskPanel
-                    security={enrichedSecurity}
-                    onSelectAgent={(ag) => {
-                      const fullAgent = agentsMap[ag.agent_id] || ag
-                      setActivePage('agents')
-                      setSelectedItem({ type: 'agent', data: fullAgent })
-                    }}
-                  />
-
-                  <div className="charts-grid">
-                    <div className="panel chart-panel">
-                      <h3 className="chart-title">Log Severity Distribution</h3>
-                      {analytics.severity_distribution?.length > 0 ? (
-                        <ResponsiveContainer width="100%" height={300}>
-                          <PieChart>
-                            <Pie
-                              data={analytics.severity_distribution}
-                              cx="50%"
-                              cy="50%"
-                              outerRadius={85}
-                              dataKey="value"
-                              label={({ name, percent }) => `${name} ${(percent * 100).toFixed(0)}%`}
-                            >
-                              {analytics.severity_distribution.map((entry, index) => (
-                                <Cell
-                                  key={`cell-${index}`}
-                                  fill={SEVERITY_COLOR_MAP[entry.name] || '#3b82f6'}
-                                />
-                              ))}
-                            </Pie>
-                            <Tooltip />
-                            <Legend verticalAlign="bottom" height={36} />
-                          </PieChart>
-                        </ResponsiveContainer>
-                      ) : (
-                        <p className="chart-empty-text">No data available</p>
-                      )}
-                    </div>
-
-                    <div className="panel chart-panel">
-                      <h3 className="chart-title">Top Event Sources</h3>
-                      {analytics.top_sources?.length > 0 ? (
-                        <ResponsiveContainer width="100%" height={300}>
-                          <BarChart data={analytics.top_sources}>
-                            <XAxis dataKey="source" stroke="#a0aec0" />
-                            <YAxis stroke="#a0aec0" allowDecimals={false} />
-                            <Tooltip />
-                            <Bar dataKey="events" fill="#3b82f6" radius={[4, 4, 0, 0]} barSize={40} />
-                          </BarChart>
-                        </ResponsiveContainer>
-                      ) : (
-                        <p className="chart-empty-text">No data available</p>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="panel chart-panel" style={{ marginTop: 20 }}>
-                    <h3 className="chart-title">24-Hour Event Activity (4-Hour Buckets, PKT)</h3>
-                    {analytics.timeline_volume?.length > 0 ? (
-                      <ResponsiveContainer width="100%" height={260}>
-                        <AreaChart
-                          data={analytics.timeline_volume.map((b) => ({
-                            ...b,
-                            label: b.bucket_utc
-                              ? parseUTC(b.bucket_utc).toLocaleTimeString('en-PK', {
-                                  timeZone: 'Asia/Karachi',
-                                  hour: '2-digit',
-                                  minute: '2-digit',
-                                  hour12: false,
-                                })
-                              : b.time,
-                          }))}
-                          margin={{ top: 10, right: 20, left: 0, bottom: 0 }}
-                        >
-                          <defs>
-                            <linearGradient id="scmVolGrad" x1="0" y1="0" x2="0" y2="1">
-                              <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.35} />
-                              <stop offset="95%" stopColor="#3b82f6" stopOpacity={0} />
-                            </linearGradient>
-                            <linearGradient id="scmWarnGrad" x1="0" y1="0" x2="0" y2="1">
-                              <stop offset="5%" stopColor="#f59e0b" stopOpacity={0.35} />
-                              <stop offset="95%" stopColor="#f59e0b" stopOpacity={0} />
-                            </linearGradient>
-                            <linearGradient id="scmErrGrad" x1="0" y1="0" x2="0" y2="1">
-                              <stop offset="5%" stopColor="#ef4444" stopOpacity={0.4} />
-                              <stop offset="95%" stopColor="#ef4444" stopOpacity={0} />
-                            </linearGradient>
-                          </defs>
-                          <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                          <XAxis dataKey="label" stroke="#a0aec0" />
-                          <YAxis stroke="#a0aec0" allowDecimals={false} />
-                          <Tooltip
-                            contentStyle={{
-                              backgroundColor: '#0f172a',
-                              border: '1px solid #334155',
-                              borderRadius: '8px',
-                              color: '#f8fafc',
-                            }}
-                          />
-                          <Legend />
-                          <Area type="monotone" dataKey="volume" name="Total Logs" stroke="#3b82f6" strokeWidth={2} fill="url(#scmVolGrad)" />
-                          <Area type="monotone" dataKey="warnings" name="Warnings" stroke="#f59e0b" strokeWidth={2} fill="url(#scmWarnGrad)" />
-                          <Area type="monotone" dataKey="errors" name="Errors" stroke="#ef4444" strokeWidth={2} fill="url(#scmErrGrad)" />
-                        </AreaChart>
-                      </ResponsiveContainer>
-                    ) : (
-                      <p className="chart-empty-text">No timeline data available</p>
-                    )}
-                  </div>
-                </>
+                <DashboardView
+                  data={data}
+                  security={enrichedSecurity}
+                  analytics={analytics}
+                  agents={agents}
+                  openAlertsCount={openAlertsCount}
+                  onNavigate={(page) => setActivePage(page)}
+                  onRefresh={() => {
+                    fetchDashboard()
+                    fetchAgents()
+                  }}
+                  onSelectAgent={(ag) => {
+                    const fullAgent = agentsMap[ag.agent_id] || ag
+                    setActivePage('agents')
+                    setSelectedItem({ type: 'agent', data: fullAgent })
+                  }}
+                />
               )}
             </>
           )}
