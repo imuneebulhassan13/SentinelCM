@@ -1,0 +1,18 @@
+[Unit]
+Description=SentinelCM Linux SIEM & FIM Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/sentinelcm-agent
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/sentinelcm-agent/venv/bin/python /opt/sentinelcm-agent/sentinel_agent.py --config /etc/sentinelcm-agent/config.json
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

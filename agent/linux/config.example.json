@@ -1,0 +1,32 @@
+{
+  "server_url": "http://<SERVER_LAN_IP>:8000",
+  "agent_version": "2.0.0-linux",
+  "state_file": "/var/lib/sentinelcm-agent/state.json",
+  "queue_file": "/var/lib/sentinelcm-agent/queue.json",
+  "heartbeat_interval_seconds": 10,
+  "fim_interval_seconds": 10,
+  "telemetry_interval_seconds": 60,
+  "log_poll_seconds": 2,
+  "request_timeout_seconds": 5,
+  "max_queue_size": 2000,
+  "log_mode": "auto",
+  "log_files": [
+    "/var/log/auth.log",
+    "/var/log/secure",
+    "/var/log/syslog",
+    "/var/log/messages"
+  ],
+  "log_sudo_commands": false,
+  "fim_paths": [
+    "/etc/hosts",
+    "/etc/ssh/sshd_config",
+    "/etc/passwd",
+    "/etc/shadow"
+  ],
+  "backup_sensitive_files": false,
+  "no_backup_paths": [
+    "/etc/shadow",
+    "/etc/gshadow"
+  ],
+  "max_backup_bytes": 262144
+}
