@@ -5,7 +5,7 @@ import os
 AGENT_DIR = os.path.dirname(os.path.dirname(__file__))
 CONFIG_FILE = os.path.join(AGENT_DIR, "config.json")
 ENV_FILE = os.path.join(AGENT_DIR, ".env")
-DEFAULT_SERVER_URL = "http://192.168.0.101:8000"  # ipconfig se confirm kar lein
+DEFAULT_SERVER_URL = "http://127.0.0.1:8000"
 
 
 def _read_cli_server_url():
