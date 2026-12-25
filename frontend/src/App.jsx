@@ -105,6 +105,80 @@ const describeRuleConditions = (rule) => {
   return parts.length > 0 ? parts.join(' AND ') : 'Any event'
 }
 
+const matchesLiveLogFilters = (newLog, filters, agentsById) => {
+  const {
+    logSearch: s,
+    logLevel: lvl,
+    logSource: src,
+    logAgent: agFilter,
+    logEventId: evFilter,
+    logRangePreset: preset,
+    logStartTime: startStr,
+    logEndTime: endStr,
+  } = filters
+
+  // 1. Respect active time window so live WS events do not pollute historical Custom Range queries
+  const logDt = parseUTC(newLog.timestamp)
+  if (preset === 'custom') {
+    if (!logDt || isNaN(logDt.getTime())) return false
+    if (startStr) {
+      const startDt = new Date(startStr)
+      if (!isNaN(startDt.getTime()) && logDt < startDt) return false
+    }
+    if (endStr) {
+      const endDt = new Date(endStr)
+      if (!isNaN(endDt.getTime()) && logDt > endDt) return false
+    }
+  } else if (preset !== 'all') {
+    const msMap = { '15m': 900000, '1h': 3600000, '24h': 86400000, '7d': 604800000 }
+    const span = msMap[preset]
+    if (span && (!logDt || isNaN(logDt.getTime()) || logDt.getTime() < Date.now() - span)) {
+      return false
+    }
+  }
+
+  // 2. Dropdown filters
+  if (lvl !== 'all' && !(newLog.level || '').toLowerCase().includes(lvl.toLowerCase())) return false
+  if (src !== 'all' && !(newLog.source || '').toLowerCase().includes(src.toLowerCase())) return false
+  if (agFilter !== 'all' && newLog.agent_id !== agFilter) return false
+  if (evFilter.trim() && String(newLog.event_id ?? '') !== evFilter.trim()) return false
+
+  // 3. Structured query token matcher
+  if (s.trim()) {
+    const tokens = s.match(/(?:[^\s"]+|"[^"]*")+/g) || []
+    const hostname = (agentsById[newLog.agent_id]?.hostname || '').toLowerCase()
+    const levelLow = String(newLog.level || '').toLowerCase()
+    const sourceLow = String(newLog.source || '').toLowerCase()
+    const agentLow = String(newLog.agent_id || '').toLowerCase()
+    const eventStr = String(newLog.event_id ?? '')
+    const hay = `${newLog.log_name || ''} ${newLog.message || ''} ${sourceLow} ${agentLow} ${hostname} ${eventStr}`.toLowerCase()
+
+    for (const rawTok of tokens) {
+      const colonIdx = rawTok.indexOf(':')
+      if (colonIdx > 0 && !rawTok.startsWith('"')) {
+        const key = rawTok.slice(0, colonIdx).toLowerCase()
+        const val = rawTok.slice(colonIdx + 1).replace(/"/g, '').trim().toLowerCase()
+        if (!val) continue
+        if (key === 'level') {
+          if (!levelLow.includes(val)) return false
+        } else if (key === 'source') {
+          if (!sourceLow.includes(val)) return false
+        } else if (key === 'agent' || key === 'agent_id') {
+          if (!agentLow.includes(val) && !hostname.includes(val)) return false
+        } else if (key === 'event' || key === 'event_id') {
+          if (eventStr !== val) return false
+        } else if (!hay.includes(rawTok.replace(/"/g, '').toLowerCase())) {
+          return false
+        }
+      } else if (!hay.includes(rawTok.replace(/"/g, '').toLowerCase())) {
+        return false
+      }
+    }
+  }
+
+  return true
+}
+
 const AUDIT_GRID_STYLE = {
   display: 'grid',
   gridTemplateColumns: '175px 100px 180px 150px 95px 125px minmax(180px, 1fr)',
@@ -129,6 +203,13 @@ function App() {
   const [logSearch, setLogSearch] = useState('')
   const [logLevel, setLogLevel] = useState('all')
   const [logSource, setLogSource] = useState('all')
+
+  const [logAgent, setLogAgent] = useState('all')
+  const [logEventId, setLogEventId] = useState('')
+  const [logRangePreset, setLogRangePreset] = useState('all') // all | 15m | 1h | 24h | 7d | custom
+  const [logStartTime, setLogStartTime] = useState('')
+  const [logEndTime, setLogEndTime] = useState('')
+  const [logLimit, setLogLimit] = useState(100)
 
   const [alerts, setAlerts] = useState([])
   const [openAlertsCount, setOpenAlertsCount] = useState(null)
@@ -183,12 +264,6 @@ function App() {
     timeline_volume: [],
   })
 
-  // Keep latest filter values available inside the persistent WebSocket handler
-  const filtersRef = useRef({ logSearch: '', logLevel: 'all', logSource: 'all' })
-  useEffect(() => {
-    filtersRef.current = { logSearch, logLevel, logSource }
-  }, [logSearch, logLevel, logSource])
-
   const agentsMap = useMemo(() => {
     const map = {}
     for (const ag of agents) {
@@ -196,6 +271,38 @@ function App() {
     }
     return map
   }, [agents])
+
+  // Keep latest filter values and agents map available inside the persistent WebSocket handler
+  const filtersRef = useRef({
+    logSearch: '',
+    logLevel: 'all',
+    logSource: 'all',
+    logAgent: 'all',
+    logEventId: '',
+    logRangePreset: 'all',
+    logStartTime: '',
+    logEndTime: '',
+    logLimit: 100,
+  })
+  const agentsMapRef = useRef({})
+
+  useEffect(() => {
+    filtersRef.current = {
+      logSearch,
+      logLevel,
+      logSource,
+      logAgent,
+      logEventId,
+      logRangePreset,
+      logStartTime,
+      logEndTime,
+      logLimit,
+    }
+  }, [logSearch, logLevel, logSource, logAgent, logEventId, logRangePreset, logStartTime, logEndTime, logLimit])
+
+  useEffect(() => {
+    agentsMapRef.current = agentsMap
+  }, [agentsMap])
 
   const enrichedSecurity = useMemo(() => {
     if (!data?.security) return null
@@ -383,7 +490,7 @@ function App() {
     return () => clearInterval(timer)
   }, [isAuthenticated, fetchAgents])
 
-  // Real-time WebSocket stream with filter matching, dedupe, and memory cap
+  // Real-time WebSocket stream with full filter + time-range matching, dedupe, and row cap
   useEffect(() => {
     if (!isAuthenticated) return
     const socket = new WebSocket(WS_URL)
@@ -393,19 +500,14 @@ function App() {
         const payload = JSON.parse(event.data)
         if (payload.event_type === 'NEW_LOG' && payload.data) {
           const newLog = payload.data
-          const { logSearch: s, logLevel: lvl, logSource: src } = filtersRef.current
-          if (lvl !== 'all' && (newLog.level || '').toLowerCase() !== lvl.toLowerCase()) return
-          if (src !== 'all' && (newLog.source || '').toLowerCase() !== src.toLowerCase()) return
-          if (s.trim()) {
-            const q = s.trim().toLowerCase()
-            const hay = `${newLog.log_name || ''} ${newLog.message || ''} ${newLog.source || ''} ${newLog.agent_id || ''}`.toLowerCase()
-            if (!hay.includes(q)) return
-          }
+          const currentFilters = filtersRef.current
+          if (!matchesLiveLogFilters(newLog, currentFilters, agentsMapRef.current)) return
+          const maxRows = Math.max(100, Number(currentFilters.logLimit) || 100)
           setLogs((prev) => {
             if (newLog._id && prev.some((l) => l._id === newLog._id)) return prev
             return [newLog, ...prev]
               .sort((a, b) => (parseUTC(b.timestamp) || 0) - (parseUTC(a.timestamp) || 0))
-              .slice(0, 250)
+              .slice(0, maxRows)
           })
         } else if (payload.event_type === 'NEW_ALERT' && payload.data) {
           const newAlert = payload.data
@@ -447,6 +549,20 @@ function App() {
       if (logSearch.trim()) params.append('search', logSearch.trim())
       if (logLevel !== 'all') params.append('level', logLevel)
       if (logSource !== 'all') params.append('source', logSource)
+      if (logAgent !== 'all') params.append('agent_id', logAgent)
+      if (logEventId.trim()) params.append('event_id', logEventId.trim())
+      params.append('limit', String(logLimit))
+
+      if (logRangePreset === 'custom') {
+        if (logStartTime) params.append('start_time', new Date(logStartTime).toISOString())
+        if (logEndTime) params.append('end_time', new Date(logEndTime).toISOString())
+      } else if (logRangePreset !== 'all') {
+        const msMap = { '15m': 900000, '1h': 3600000, '24h': 86400000, '7d': 604800000 }
+        const span = msMap[logRangePreset]
+        if (span) {
+          params.append('start_time', new Date(Date.now() - span).toISOString())
+        }
+      }
 
       const res = await apiFetch(`${API_URL}/logs/${params.toString() ? `?${params.toString()}` : ''}`)
       if (res.ok) {
@@ -462,7 +578,7 @@ function App() {
     } finally {
       setLogsLoading(false)
     }
-  }, [apiFetch, logSearch, logLevel, logSource])
+  }, [apiFetch, logSearch, logLevel, logSource, logAgent, logEventId, logRangePreset, logStartTime, logEndTime, logLimit])
 
   const fetchAlerts = useCallback(async () => {
     try {
@@ -1098,7 +1214,10 @@ function App() {
               <div className="page-header logs-header-flex">
                 <div>
                   <h2>Live Logs</h2>
-                  <p>Click any event row to inspect full message, Event ID, and endpoint details</p>
+                  <p>
+                    Click any row for details · Query syntax: <code>level:error</code>{' '}
+                    <code>source:fim</code> <code>agent:kali</code> <code>event_id:9001</code>
+                  </p>
                 </div>
                 <div className="header-actions">
                   <button className="btn-refresh" onClick={fetchLogs}>Refresh</button>
@@ -1106,11 +1225,12 @@ function App() {
                 </div>
               </div>
 
-              <div className="logs-toolbar">
+              <div className="logs-toolbar" style={{ flexWrap: 'wrap', gap: '8px' }}>
                 <input
                   type="text"
-                  placeholder="Search logs..."
+                  placeholder="Query: e.g. level:error source:fim agent:kali event_id:9001 hosts"
                   className="logs-search"
+                  style={{ minWidth: '240px', flex: '1 1 260px' }}
                   value={logSearch}
                   onChange={(e) => setLogSearch(e.target.value)}
                 />
@@ -1119,6 +1239,7 @@ function App() {
                   <option value="Information">Information</option>
                   <option value="Warning">Warning</option>
                   <option value="Error">Error</option>
+                  <option value="Critical">Critical</option>
                 </select>
                 <select className="logs-filter" value={logSource} onChange={(e) => setLogSource(e.target.value)}>
                   <option value="all">All Sources</option>
@@ -1128,6 +1249,85 @@ function App() {
                   <option value="FIM Engine">FIM Engine</option>
                   <option value="FIM_INTEGRITY">FIM_INTEGRITY</option>
                 </select>
+                <select className="logs-filter" value={logAgent} onChange={(e) => setLogAgent(e.target.value)}>
+                  <option value="all">All Agents</option>
+                  {agents.map((ag) => (
+                    <option key={ag.agent_id} value={ag.agent_id}>
+                      {ag.hostname || ag.agent_id}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  placeholder="Event ID"
+                  className="logs-filter"
+                  style={{ width: '110px' }}
+                  value={logEventId}
+                  onChange={(e) => setLogEventId(e.target.value)}
+                />
+                <select
+                  className="logs-filter"
+                  value={logRangePreset}
+                  onChange={(e) => setLogRangePreset(e.target.value)}
+                >
+                  <option value="all">All Time</option>
+                  <option value="15m">Last 15m</option>
+                  <option value="1h">Last 1h</option>
+                  <option value="24h">Last 24h</option>
+                  <option value="7d">Last 7d</option>
+                  <option value="custom">Custom Range</option>
+                </select>
+                <select
+                  className="logs-filter"
+                  value={logLimit}
+                  onChange={(e) => setLogLimit(Number(e.target.value))}
+                >
+                  <option value={100}>100 rows</option>
+                  <option value={250}>250 rows</option>
+                  <option value={500}>500 rows</option>
+                  <option value={1000}>1000 rows</option>
+                </select>
+                {logRangePreset === 'custom' && (
+                  <>
+                    <input
+                      type="datetime-local"
+                      className="logs-filter"
+                      value={logStartTime}
+                      onChange={(e) => setLogStartTime(e.target.value)}
+                      title="Start time (local PKT)"
+                    />
+                    <input
+                      type="datetime-local"
+                      className="logs-filter"
+                      value={logEndTime}
+                      onChange={(e) => setLogEndTime(e.target.value)}
+                      title="End time (local PKT)"
+                    />
+                  </>
+                )}
+                {(logSearch.trim() ||
+                  logLevel !== 'all' ||
+                  logSource !== 'all' ||
+                  logAgent !== 'all' ||
+                  logEventId.trim() ||
+                  logRangePreset !== 'all') && (
+                  <button
+                    type="button"
+                    className="btn-refresh"
+                    onClick={() => {
+                      setLogSearch('')
+                      setLogLevel('all')
+                      setLogSource('all')
+                      setLogAgent('all')
+                      setLogEventId('')
+                      setLogRangePreset('all')
+                      setLogStartTime('')
+                      setLogEndTime('')
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
               </div>
 
               <div className="logs-panel">
