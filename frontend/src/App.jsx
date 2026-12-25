@@ -1,5 +1,8 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import {
+  Area,
+  AreaChart,
+  CartesianGrid,
   Cell,
   Legend,
   Bar,
@@ -202,6 +205,7 @@ function App() {
     total_logs: 0,
     severity_distribution: [],
     top_sources: [],
+    timeline_volume: [],
   })
 
   // Keep latest filter values available inside the persistent WebSocket handler
@@ -1158,6 +1162,60 @@ function App() {
                         <p className="chart-empty-text">No data available</p>
                       )}
                     </div>
+                  </div>
+
+                  <div className="panel chart-panel" style={{ marginTop: 20 }}>
+                    <h3 className="chart-title">24-Hour Event Activity (4-Hour Buckets, PKT)</h3>
+                    {analytics.timeline_volume?.length > 0 ? (
+                      <ResponsiveContainer width="100%" height={260}>
+                        <AreaChart
+                          data={analytics.timeline_volume.map((b) => ({
+                            ...b,
+                            label: b.bucket_utc
+                              ? parseUTC(b.bucket_utc).toLocaleTimeString('en-PK', {
+                                  timeZone: 'Asia/Karachi',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                  hour12: false,
+                                })
+                              : b.time,
+                          }))}
+                          margin={{ top: 10, right: 20, left: 0, bottom: 0 }}
+                        >
+                          <defs>
+                            <linearGradient id="scmVolGrad" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.35} />
+                              <stop offset="95%" stopColor="#3b82f6" stopOpacity={0} />
+                            </linearGradient>
+                            <linearGradient id="scmWarnGrad" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="5%" stopColor="#f59e0b" stopOpacity={0.35} />
+                              <stop offset="95%" stopColor="#f59e0b" stopOpacity={0} />
+                            </linearGradient>
+                            <linearGradient id="scmErrGrad" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="5%" stopColor="#ef4444" stopOpacity={0.4} />
+                              <stop offset="95%" stopColor="#ef4444" stopOpacity={0} />
+                            </linearGradient>
+                          </defs>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                          <XAxis dataKey="label" stroke="#a0aec0" />
+                          <YAxis stroke="#a0aec0" allowDecimals={false} />
+                          <Tooltip
+                            contentStyle={{
+                              backgroundColor: '#0f172a',
+                              border: '1px solid #334155',
+                              borderRadius: '8px',
+                              color: '#f8fafc',
+                            }}
+                          />
+                          <Legend />
+                          <Area type="monotone" dataKey="volume" name="Total Logs" stroke="#3b82f6" strokeWidth={2} fill="url(#scmVolGrad)" />
+                          <Area type="monotone" dataKey="warnings" name="Warnings" stroke="#f59e0b" strokeWidth={2} fill="url(#scmWarnGrad)" />
+                          <Area type="monotone" dataKey="errors" name="Errors" stroke="#ef4444" strokeWidth={2} fill="url(#scmErrGrad)" />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    ) : (
+                      <p className="chart-empty-text">No timeline data available</p>
+                    )}
                   </div>
                 </>
               )}

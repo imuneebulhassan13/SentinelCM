@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+﻿from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends
 
 from app.core.dependencies import get_current_user
@@ -38,14 +38,96 @@ async def get_analytics_summary(user=Depends(get_current_user)):
         for item in source_res
     ]
 
-    # 3. Time-Series Event Volume (Last 24 Hours / 4-Hour Slots)
+    # 3. Real Time-Series Event Volume (Last 24 Hours in six 4-hour buckets)
     now_utc = datetime.now(timezone.utc)
-    time_series_data = []
+    window_end = now_utc.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    window_start = window_end - timedelta(hours=24)
 
-    for i in range(5, -1, -1):
-        slot_time = now_utc - timedelta(hours=i * 4)
-        time_label = slot_time.strftime("%H:00")
-        time_series_data.append({"time": time_label, "volume": 0})
+    buckets = []
+    for i in range(6):
+        slot_start = window_start + timedelta(hours=i * 4)
+        buckets.append(
+            {
+                "time": slot_start.strftime("%H:00"),
+                "bucket_utc": slot_start.isoformat(),
+                "volume": 0,
+                "errors": 0,
+                "warnings": 0,
+            }
+        )
+
+    timeline_pipeline = [
+        {
+            "$project": {
+                "level": 1,
+                "parsed_ts": {
+                    "$cond": [
+                        {"$eq": [{"$type": "$timestamp"}, "date"]},
+                        "$timestamp",
+                        {
+                            "$cond": [
+                                {"$eq": [{"$type": "$timestamp"}, "string"]},
+                                {
+                                    "$convert": {
+                                        "input": {
+                                            "$replaceOne": {
+                                                "input": "$timestamp",
+                                                "find": " ",
+                                                "replacement": "T",
+                                            }
+                                        },
+                                        "to": "date",
+                                        "onError": None,
+                                        "onNull": None,
+                                    }
+                                },
+                                None,
+                            ]
+                        },
+                    ]
+                },
+            }
+        },
+        {"$match": {"parsed_ts": {"$gte": window_start, "$lt": window_end}}},
+        {
+            "$project": {
+                "level": {"$toLower": {"$ifNull": ["$level", "information"]}},
+                "slot": {
+                    "$floor": {
+                        "$divide": [
+                            {"$subtract": ["$parsed_ts", window_start]},
+                            4 * 3600 * 1000,
+                        ]
+                    }
+                },
+            }
+        },
+        {
+            "$group": {
+                "_id": "$slot",
+                "volume": {"$sum": 1},
+                "errors": {
+                    "$sum": {
+                        "$cond": [{"$in": ["$level", ["error", "critical", "high"]]}, 1, 0]
+                    }
+                },
+                "warnings": {
+                    "$sum": {"$cond": [{"$eq": ["$level", "warning"]}, 1, 0]}
+                },
+            }
+        },
+    ]
+
+    timeline_res = await logs_col.aggregate(timeline_pipeline).to_list(length=10)
+    for row in timeline_res:
+        raw_slot = row.get("_id")
+        if raw_slot is None:
+            continue
+        idx = int(raw_slot)
+        if 0 <= idx < 6:
+            buckets[idx]["volume"] = row.get("volume", 0)
+            buckets[idx]["errors"] = row.get("errors", 0)
+            buckets[idx]["warnings"] = row.get("warnings", 0)
 
     total_logs = await logs_col.count_documents({})
 
@@ -53,5 +135,5 @@ async def get_analytics_summary(user=Depends(get_current_user)):
         "total_logs": total_logs,
         "severity_distribution": severity_data,
         "top_sources": source_data,
-        "timeline_volume": time_series_data,
+        "timeline_volume": buckets,
     }
