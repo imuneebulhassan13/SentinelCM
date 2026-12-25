@@ -127,6 +127,14 @@ const describeRuleConditions = (rule) => {
   return parts.length > 0 ? parts.join(' AND ') : 'Any event'
 }
 
+const AUDIT_GRID_STYLE = {
+  display: 'grid',
+  gridTemplateColumns: '175px 100px 180px 150px 95px 125px minmax(180px, 1fr)',
+  gap: '12px',
+  alignItems: 'center',
+  minWidth: '960px',
+}
+
 function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false)
   const [authChecking, setAuthChecking] = useState(true)
@@ -148,6 +156,11 @@ function App() {
   const [openAlertsCount, setOpenAlertsCount] = useState(null)
   const [alertsNotice, setAlertsNotice] = useState('')
   const [alertsError, setAlertsError] = useState('')
+  const [alertSearch, setAlertSearch] = useState('')
+  const [alertStatusFilter, setAlertStatusFilter] = useState('all')
+  const [alertSeverityFilter, setAlertSeverityFilter] = useState('all')
+  const [alertAgentFilter, setAlertAgentFilter] = useState('all')
+
   const [agents, setAgents] = useState([])
   const [baselines, setBaselines] = useState([])
   const [selectedItem, setSelectedItem] = useState(null)
@@ -176,6 +189,14 @@ function App() {
   const [opsError, setOpsError] = useState('')
   const [archiveRetentionDays, setArchiveRetentionDays] = useState(7)
   const [archiveDeleteDb, setArchiveDeleteDb] = useState(false)
+
+  // Security Audit Logs state (Admin-only)
+  const [auditLogs, setAuditLogs] = useState([])
+  const [auditLoading, setAuditLoading] = useState(false)
+  const [auditError, setAuditError] = useState('')
+  const [auditSearch, setAuditSearch] = useState('')
+  const [auditActionFilter, setAuditActionFilter] = useState('all')
+  const [auditStatusFilter, setAuditStatusFilter] = useState('all')
 
   const [analytics, setAnalytics] = useState({
     total_logs: 0,
@@ -207,6 +228,56 @@ function App() {
       : []
     return { ...data.security, top_risk_agents: top }
   }, [data, agentsMap])
+
+  const filteredAlerts = useMemo(() => {
+    const q = alertSearch.trim().toLowerCase()
+    return alerts.filter((alert) => {
+      if (alertStatusFilter === 'open' && alert.acknowledged) return false
+      if (alertStatusFilter === 'resolved' && !alert.acknowledged) return false
+      if (alertSeverityFilter !== 'all') {
+        const sev = String(alert.severity || alert.level || '').toLowerCase()
+        if (sev !== alertSeverityFilter.toLowerCase()) return false
+      }
+      if (alertAgentFilter !== 'all' && alert.agent_id !== alertAgentFilter) return false
+      if (q) {
+        const agentName = agentsMap[alert.agent_id]?.hostname || ''
+        const hay = `${alert.title || ''} ${alert.log_name || ''} ${alert.message || ''} ${alert.source || ''} ${alert.mitre_id || ''} ${alert.mitre_tactic || ''} ${alert.rule_name || ''} ${alert.agent_id || ''} ${agentName}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }, [alerts, alertSearch, alertStatusFilter, alertSeverityFilter, alertAgentFilter, agentsMap])
+
+  const hasActiveAlertFilters = Boolean(
+    alertSearch.trim() ||
+      alertStatusFilter !== 'all' ||
+      alertSeverityFilter !== 'all' ||
+      alertAgentFilter !== 'all'
+  )
+
+  const auditActionOptions = useMemo(() => {
+    const set = new Set()
+    for (const row of auditLogs) {
+      if (row.action) set.add(row.action)
+    }
+    return Array.from(set).sort()
+  }, [auditLogs])
+
+  const filteredAuditLogs = useMemo(() => {
+    const q = auditSearch.trim().toLowerCase()
+    return auditLogs.filter((entry) => {
+      if (auditActionFilter !== 'all' && entry.action !== auditActionFilter) return false
+      if (auditStatusFilter !== 'all') {
+        const st = String(entry.status || '').toUpperCase()
+        if (st !== auditStatusFilter) return false
+      }
+      if (q) {
+        const hay = `${entry.user || ''} ${entry.action || ''} ${entry.resource || ''} ${entry.details || ''} ${entry.ip_address || ''}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }, [auditLogs, auditSearch, auditActionFilter, auditStatusFilter])
 
   const getAgentLabel = (agentId) => {
     if (!agentId) return { name: 'N/A', sub: '' }
@@ -489,6 +560,24 @@ function App() {
     }
   }, [apiFetch])
 
+  const fetchAuditLogs = useCallback(async () => {
+    setAuditLoading(true)
+    setAuditError('')
+    try {
+      const res = await apiFetch(`${API_URL}/audit/logs`)
+      if (res.ok) {
+        const result = await res.json()
+        setAuditLogs(result.audit_logs || [])
+      } else {
+        setAuditError(await extractErrorDetail(res))
+      }
+    } catch (err) {
+      setAuditError(err.message)
+    } finally {
+      setAuditLoading(false)
+    }
+  }, [apiFetch])
+
   useEffect(() => {
     if (!isAuthenticated || activePage !== 'dashboard') return
     fetchDashboard()
@@ -513,6 +602,15 @@ function App() {
     if (!isAuthenticated || activePage !== 'operations') return
     fetchOperations()
   }, [isAuthenticated, activePage, fetchOperations])
+
+  useEffect(() => {
+    if (!isAuthenticated || activePage !== 'audit') return
+    if (userRole !== 'admin') {
+      setActivePage('dashboard')
+      return
+    }
+    fetchAuditLogs()
+  }, [isAuthenticated, activePage, userRole, fetchAuditLogs])
 
   useEffect(() => {
     if (!isAuthenticated || activePage !== 'configuration') return
@@ -855,6 +953,8 @@ function App() {
       ? 'CORRELATION RULES'
       : activePage === 'operations'
       ? 'SYSTEM OPERATIONS'
+      : activePage === 'audit'
+      ? 'SECURITY AUDIT LOGS'
       : activePage.toUpperCase()
 
   return (
@@ -919,6 +1019,14 @@ function App() {
             >
               <span className="nav-icon">⊞</span> Operations
             </button>
+            {userRole === 'admin' && (
+              <button
+                className={`nav-item ${activePage === 'audit' ? 'active' : ''}`}
+                onClick={() => setActivePage('audit')}
+              >
+                <span className="nav-icon">▤</span> Audit Logs
+              </button>
+            )}
           </div>
         </nav>
 
@@ -936,11 +1044,16 @@ function App() {
               localStorage.removeItem('token')
               setCurrentUser(null)
               setUserRole('analyst')
+              setActivePage('dashboard')
               setSelectedItem(null)
               setSummaryAlert(null)
               setOpenAlertsCount(null)
               setAlertsNotice('')
               setAlertsError('')
+              setAlertSearch('')
+              setAlertStatusFilter('all')
+              setAlertSeverityFilter('all')
+              setAlertAgentFilter('all')
               setShowRuleModal(false)
               setRules([])
               setOpsNotif(null)
@@ -948,6 +1061,11 @@ function App() {
               setOpsArchives([])
               setOpsNotice('')
               setOpsError('')
+              setAuditLogs([])
+              setAuditError('')
+              setAuditSearch('')
+              setAuditActionFilter('all')
+              setAuditStatusFilter('all')
               setIsAuthenticated(false)
             }}
           >
@@ -1146,10 +1264,18 @@ function App() {
                       </span>
                     )}
                   </h2>
-                  <p>Showing latest 100 alerts · Click any card for raw payload or generate a MITRE incident playbook</p>
+                  <p>
+                    Showing {filteredAlerts.length} of {alerts.length} loaded alerts · Click any card for raw payload or generate a MITRE incident playbook
+                  </p>
                 </div>
                 <div className="header-actions">
                   <button className="btn-refresh" onClick={fetchAlerts}>Refresh</button>
+                  <button
+                    className="btn-export-csv"
+                    onClick={() => exportToCSV(filteredAlerts, 'sentinelcm_alerts.csv')}
+                  >
+                    Export CSV
+                  </button>
                   {userRole === 'admin' && (
                     <button
                       type="button"
@@ -1161,13 +1287,72 @@ function App() {
                   )}
                 </div>
               </div>
+
+              <div className="logs-toolbar">
+                <input
+                  type="text"
+                  placeholder="Search alerts, MITRE ID, rule, or message..."
+                  className="logs-search"
+                  value={alertSearch}
+                  onChange={(e) => setAlertSearch(e.target.value)}
+                />
+                <select
+                  className="logs-filter"
+                  value={alertStatusFilter}
+                  onChange={(e) => setAlertStatusFilter(e.target.value)}
+                >
+                  <option value="all">All Status</option>
+                  <option value="open">Open Only</option>
+                  <option value="resolved">Resolved Only</option>
+                </select>
+                <select
+                  className="logs-filter"
+                  value={alertSeverityFilter}
+                  onChange={(e) => setAlertSeverityFilter(e.target.value)}
+                >
+                  <option value="all">All Severities</option>
+                  <option value="Critical">Critical</option>
+                  <option value="High">High</option>
+                  <option value="Medium">Medium</option>
+                  <option value="Low">Low</option>
+                </select>
+                <select
+                  className="logs-filter"
+                  value={alertAgentFilter}
+                  onChange={(e) => setAlertAgentFilter(e.target.value)}
+                >
+                  <option value="all">All Agents</option>
+                  {agents.map((ag) => (
+                    <option key={ag.agent_id} value={ag.agent_id}>
+                      {ag.hostname || ag.agent_id}
+                    </option>
+                  ))}
+                </select>
+                {hasActiveAlertFilters && (
+                  <button
+                    type="button"
+                    className="btn-refresh"
+                    onClick={() => {
+                      setAlertSearch('')
+                      setAlertStatusFilter('all')
+                      setAlertSeverityFilter('all')
+                      setAlertAgentFilter('all')
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
               {alertsNotice && <div className="status-banner ops-notice-ok">{alertsNotice}</div>}
               {alertsError && <div className="status-banner error-banner">{alertsError}</div>}
               <div className="alerts-container">
                 {alerts.length === 0 ? (
                   <div className="logs-panel logs-empty">No security alerts triggered.</div>
+                ) : filteredAlerts.length === 0 ? (
+                  <div className="logs-panel logs-empty">No alerts match your current filters.</div>
                 ) : (
-                  alerts.map((alert, idx) => {
+                  filteredAlerts.map((alert, idx) => {
                     const sevRaw = String(alert.severity || alert.level || 'Warning')
                     const isHigh = ['error', 'critical', 'high'].includes(sevRaw.toLowerCase())
                     const ag = getAgentLabel(alert.agent_id)
@@ -1744,6 +1929,123 @@ function App() {
               )}
             </section>
           )}
+
+          {activePage === 'audit' && userRole === 'admin' && (
+            <section className="logs-page">
+              <div className="page-header logs-header-flex">
+                <div>
+                  <h2>Security Audit Trail</h2>
+                  <p>
+                    Immutable admin-only record of logins, alert acknowledgments, FIM restores, and config actions · Showing {filteredAuditLogs.length} of {auditLogs.length}
+                  </p>
+                </div>
+                <div className="header-actions">
+                  <button className="btn-refresh" onClick={fetchAuditLogs}>Refresh</button>
+                  <button
+                    className="btn-export-csv"
+                    onClick={() => exportToCSV(filteredAuditLogs, 'sentinelcm_audit_logs.csv')}
+                  >
+                    Export CSV
+                  </button>
+                </div>
+              </div>
+
+              <div className="logs-toolbar">
+                <input
+                  type="text"
+                  placeholder="Search user, action, resource, details, or IP..."
+                  className="logs-search"
+                  value={auditSearch}
+                  onChange={(e) => setAuditSearch(e.target.value)}
+                />
+                <select
+                  className="logs-filter"
+                  value={auditActionFilter}
+                  onChange={(e) => setAuditActionFilter(e.target.value)}
+                >
+                  <option value="all">All Actions</option>
+                  {auditActionOptions.map((act) => (
+                    <option key={act} value={act}>{act}</option>
+                  ))}
+                </select>
+                <select
+                  className="logs-filter"
+                  value={auditStatusFilter}
+                  onChange={(e) => setAuditStatusFilter(e.target.value)}
+                >
+                  <option value="all">All Status</option>
+                  <option value="SUCCESS">SUCCESS</option>
+                  <option value="FAILED">FAILED</option>
+                </select>
+              </div>
+
+              {auditError && <div className="status-banner error-banner">{auditError}</div>}
+
+              <div className="logs-panel" style={{ overflowX: 'auto' }}>
+                <div className="logs-table">
+                  <div className="logs-table-header" style={AUDIT_GRID_STYLE}>
+                    <span>Timestamp (PKT)</span>
+                    <span>User</span>
+                    <span>Action</span>
+                    <span>Resource</span>
+                    <span>Status</span>
+                    <span>IP Address</span>
+                    <span>Details</span>
+                  </div>
+                  {auditLoading ? (
+                    <div className="logs-empty"><strong>Loading audit logs...</strong></div>
+                  ) : auditLogs.length === 0 ? (
+                    <div className="logs-empty">No audit trail entries recorded yet.</div>
+                  ) : filteredAuditLogs.length === 0 ? (
+                    <div className="logs-empty">No audit entries match your filters.</div>
+                  ) : (
+                    filteredAuditLogs.map((entry, idx) => {
+                      const isOk = String(entry.status || '').toUpperCase() === 'SUCCESS'
+                      return (
+                        <div
+                          className="logs-table-row clickable"
+                          style={AUDIT_GRID_STYLE}
+                          key={entry._id || idx}
+                          onClick={() => setSelectedItem({ type: 'audit', data: entry })}
+                        >
+                          <span className="cell-stack">
+                            <span className="log-timestamp">{formatPST(entry.timestamp)}</span>
+                            <span className="cell-sub">{timeAgo(entry.timestamp)}</span>
+                          </span>
+                          <span style={{ color: '#f8fafc', fontWeight: 600 }} title={entry.user}>
+                            {entry.user || 'system'}
+                          </span>
+                          <span>
+                            <span className="badge" title={entry.action}>{entry.action || 'UNKNOWN'}</span>
+                          </span>
+                          <span className="log-agent" title={entry.resource}>
+                            {entry.resource || 'N/A'}
+                          </span>
+                          <span>
+                            <strong className={`level-badge level-${isOk ? 'online' : 'error'}`}>
+                              {entry.status || 'UNKNOWN'}
+                            </strong>
+                          </span>
+                          <span className="log-agent">{entry.ip_address || 'N/A'}</span>
+                          <span
+                            style={{
+                              color: '#cbd5e1',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                            title={entry.details}
+                          >
+                            {entry.details || '—'}
+                          </span>
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
         </main>
       </div>
 
@@ -1946,18 +2248,35 @@ function App() {
                 {selectedItem.type === 'agent' && 'Agent Details'}
                 {selectedItem.type === 'fim' && 'FIM Baseline Details'}
                 {selectedItem.type === 'rule' && 'Correlation Rule Details'}
+                {selectedItem.type === 'audit' && 'Security Audit Log Details'}
               </h3>
               <button className="modal-close" onClick={() => setSelectedItem(null)}>×</button>
             </div>
             <div className="modal-body">
               <div className="detail-grid">
-                {selectedItem.type !== 'rule' && (
+                {selectedItem.type !== 'rule' && selectedItem.type !== 'audit' && (
                   <div className="detail-field">
                     <label>Agent</label>
                     <span>
                       {getAgentLabel(selectedItem.data.agent_id).name} ({selectedItem.data.agent_id || 'N/A'})
                     </span>
                   </div>
+                )}
+                {selectedItem.type === 'audit' && (
+                  <>
+                    <div className="detail-field">
+                      <label>User</label>
+                      <span>{selectedItem.data.user || 'system'}</span>
+                    </div>
+                    <div className="detail-field">
+                      <label>Action</label>
+                      <span>{selectedItem.data.action || 'N/A'}</span>
+                    </div>
+                    <div className="detail-field">
+                      <label>Resource</label>
+                      <span>{selectedItem.data.resource || 'N/A'}</span>
+                    </div>
+                  </>
                 )}
                 <div className="detail-field">
                   <label>{selectedItem.type === 'rule' ? 'Last Updated (PKT)' : 'Timestamp (PKT)'}</label>
@@ -2106,6 +2425,13 @@ function App() {
                       Acknowledge Alert
                     </button>
                   )}
+                </div>
+              )}
+
+              {selectedItem.type === 'audit' && selectedItem.data.details && (
+                <div>
+                  <span className="detail-section-label">Action Details</span>
+                  <div className="detail-message-box">{selectedItem.data.details}</div>
                 </div>
               )}
 
