@@ -2,7 +2,9 @@ import argparse
 import json
 import os
 
-AGENT_DIR = os.path.dirname(os.path.dirname(__file__))
+from utils.paths import get_app_dir
+
+AGENT_DIR = get_app_dir()
 CONFIG_FILE = os.path.join(AGENT_DIR, "config.json")
 ENV_FILE = os.path.join(AGENT_DIR, ".env")
 DEFAULT_SERVER_URL = "http://127.0.0.1:8000"

@@ -1,8 +1,11 @@
 import json
 import os
 
+from utils.paths import get_app_dir
+
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-QUEUE_FILE = os.path.join(BASE_DIR, "state", "queue.json")
+QUEUE_FILE = os.path.join(get_app_dir(), "state", "queue.json")
 
 
 def load_queue():

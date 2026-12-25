@@ -1,8 +1,9 @@
 import json
 import os
 
-# Script ke absolute path ke mutabiq directory resolve karna
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+from utils.paths import get_app_dir
+
+BASE_DIR = os.path.join(get_app_dir(), "state")
 STATE_FILE = os.path.join(BASE_DIR, "state.json")
 
 

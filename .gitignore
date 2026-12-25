@@ -49,3 +49,5 @@ agent/dist/
 *.exe
 .DS_Store
 Thumbs.db
+agent/*.spec
+agent/*.zip

@@ -3,9 +3,9 @@ import os
 import socket
 
 # Always resolve to agent/config.json regardless of working directory
-CONFIG_FILE = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.json"
-)
+from utils.paths import get_app_dir
+
+CONFIG_FILE = os.path.join(get_app_dir(), "config.json")
 
 
 def _read_raw_config():

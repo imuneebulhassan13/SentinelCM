@@ -14,7 +14,7 @@ def measure_agent_footprint():
     memory_info = process.memory_info()
     ram_usage_mb = memory_info.rss / (1024 * 1024)  # Convert bytes to MB
 
-    print(f"\n📊 [Agent Performance Profile]")
+    print(f"\n[Agent Performance Profile]")
     print(f" ├─ RAM Footprint : {ram_usage_mb:.2f} MB")
     print(f" └─ CPU Footprint : {cpu_usage:.2f} %")
     
