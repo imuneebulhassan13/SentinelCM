@@ -322,7 +322,13 @@ async def evaluate_correlation_rules(log: Any) -> Dict[str, Any]:
             "mitre_id": mitre_id,
             "mitre_tactic": mitre_tactic,
             "timestamp": iso_now,
+            "last_seen": iso_now,
+            "repeat_count": matched_count,
             "acknowledged": False,
+            "status": "open",
+            "assigned_to": None,
+            "resolution_note": None,
+            "triage_history": [],
         }
 
         inserted = await alerts_col.insert_one(alert_doc)

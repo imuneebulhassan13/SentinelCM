@@ -1,3 +1,4 @@
+import asyncio
 import gzip
 import hashlib
 import json
@@ -14,6 +15,7 @@ from app.core.config import settings
 from app.models.agent import get_agent_collection
 
 _scheduler: Optional[AsyncIOScheduler] = None
+_ARCHIVE_LOCK = asyncio.Lock()
 
 
 def _get_archive_dir() -> Path:
@@ -61,82 +63,92 @@ async def run_log_archive(
     max_records: int = 5000,
 ) -> Dict[str, Any]:
     days = settings.ARCHIVE_RETENTION_DAYS if retention_days is None else max(0, int(retention_days))
-    now_utc = datetime.now(timezone.utc)
-    cutoff_utc = now_utc - timedelta(days=days)
-
-    db = get_agent_collection().database
-    logs_col = db["logs"]
-
-    matched_docs: List[Dict[str, Any]] = []
-    matched_ids: List[Any] = []
-
-    cursor = logs_col.find({}).sort("timestamp", 1)
-    async for doc in cursor:
-        ts = _parse_utc(doc.get("timestamp"))
-        if ts is None:
-            continue
-        if days == 0 or ts < cutoff_utc:
-            matched_ids.append(doc["_id"])
-            matched_docs.append(doc)
-            if len(matched_docs) >= max_records:
-                break
-
-    if not matched_docs:
+    if _ARCHIVE_LOCK.locked():
         return {
-            "status": "no_logs_to_archive",
+            "status": "already_running",
             "retention_days": days,
-            "cutoff_utc": cutoff_utc.isoformat(),
             "archived_count": 0,
             "deleted_count": 0,
             "filename": None,
         }
 
-    archive_dir = _get_archive_dir()
-    stamp = now_utc.strftime("%Y%m%d_%H%M%S")
-    filename = f"sentinelcm_logs_{stamp}_{len(matched_docs)}.json.gz"
-    file_path = archive_dir / filename
+    async with _ARCHIVE_LOCK:
+        now_utc = datetime.now(timezone.utc)
+        cutoff_utc = now_utc - timedelta(days=days)
 
-    payload = {
-        "metadata": {
-            "schema_version": "1.0",
-            "archived_at_utc": now_utc.isoformat(),
+        db = get_agent_collection().database
+        logs_col = db["logs"]
+
+        matched_docs: List[Dict[str, Any]] = []
+        matched_ids: List[Any] = []
+
+        cursor = logs_col.find({}).sort("timestamp", 1)
+        async for doc in cursor:
+            ts = _parse_utc(doc.get("timestamp"))
+            if ts is None:
+                continue
+            if days == 0 or ts < cutoff_utc:
+                matched_ids.append(doc["_id"])
+                matched_docs.append(doc)
+                if len(matched_docs) >= max_records:
+                    break
+
+        if not matched_docs:
+            return {
+                "status": "no_logs_to_archive",
+                "retention_days": days,
+                "cutoff_utc": cutoff_utc.isoformat(),
+                "archived_count": 0,
+                "deleted_count": 0,
+                "filename": None,
+            }
+
+        archive_dir = _get_archive_dir()
+        stamp = now_utc.strftime("%Y%m%d_%H%M%S")
+        filename = f"sentinelcm_logs_{stamp}_{len(matched_docs)}.json.gz"
+        file_path = archive_dir / filename
+
+        payload = {
+            "metadata": {
+                "schema_version": "1.0",
+                "archived_at_utc": now_utc.isoformat(),
+                "retention_days": days,
+                "cutoff_utc": cutoff_utc.isoformat(),
+                "record_count": len(matched_docs),
+                "deleted_from_db": bool(delete_from_db),
+            },
+            "logs": matched_docs,
+        }
+
+        raw_bytes = json.dumps(payload, default=_json_default, ensure_ascii=False).encode("utf-8")
+        with gzip.open(file_path, "wb", compresslevel=6) as gz:
+            gz.write(raw_bytes)
+
+        file_size = file_path.stat().st_size
+        checksum = _sha256_file(file_path)
+
+        deleted_count = 0
+        if delete_from_db and matched_ids:
+            del_res = await logs_col.delete_many({"_id": {"$in": matched_ids}})
+            deleted_count = int(del_res.deleted_count)
+
+        logger.info(
+            f"[Archive] Saved {len(matched_docs)} logs -> {filename} "
+            f"({len(raw_bytes)}B -> {file_size}B, deleted={deleted_count})"
+        )
+
+        return {
+            "status": "archived",
+            "filename": filename,
             "retention_days": days,
             "cutoff_utc": cutoff_utc.isoformat(),
-            "record_count": len(matched_docs),
-            "deleted_from_db": bool(delete_from_db),
-        },
-        "logs": matched_docs,
-    }
-
-    raw_bytes = json.dumps(payload, default=_json_default, ensure_ascii=False).encode("utf-8")
-    with gzip.open(file_path, "wb", compresslevel=6) as gz:
-        gz.write(raw_bytes)
-
-    file_size = file_path.stat().st_size
-    checksum = _sha256_file(file_path)
-
-    deleted_count = 0
-    if delete_from_db and matched_ids:
-        del_res = await logs_col.delete_many({"_id": {"$in": matched_ids}})
-        deleted_count = int(del_res.deleted_count)
-
-    logger.info(
-        f"[Archive] Saved {len(matched_docs)} logs -> {filename} "
-        f"({len(raw_bytes)}B -> {file_size}B, deleted={deleted_count})"
-    )
-
-    return {
-        "status": "archived",
-        "filename": filename,
-        "retention_days": days,
-        "cutoff_utc": cutoff_utc.isoformat(),
-        "archived_count": len(matched_docs),
-        "deleted_count": deleted_count,
-        "raw_bytes": len(raw_bytes),
-        "compressed_bytes": file_size,
-        "compression_ratio": round(file_size / max(1, len(raw_bytes)), 3),
-        "sha256": checksum,
-    }
+            "archived_count": len(matched_docs),
+            "deleted_count": deleted_count,
+            "raw_bytes": len(raw_bytes),
+            "compressed_bytes": file_size,
+            "compression_ratio": round(file_size / max(1, len(raw_bytes)), 3),
+            "sha256": checksum,
+        }
 
 
 def list_archives() -> List[Dict[str, Any]]:
@@ -156,7 +168,6 @@ def list_archives() -> List[Dict[str, Any]]:
 
 
 def resolve_archive_path(filename: str) -> Optional[Path]:
-    # Strictly block path traversal and non-.json.gz files
     if not filename or "/" in filename or "\\" in filename or ".." in filename:
         return None
     if not filename.endswith(".json.gz"):

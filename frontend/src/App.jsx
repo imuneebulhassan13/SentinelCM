@@ -6,6 +6,7 @@ import IncidentSummaryModal from './components/IncidentSummaryModal.jsx'
 import DashboardView from './components/DashboardView.jsx'
 import CustomDashboardsView from './components/CustomDashboardsView.jsx'
 import SaveDashboardModal from './components/SaveDashboardModal.jsx'
+import UsersView from './components/UsersView.jsx'
 
 const IS_HTTPS = window.location.protocol === 'https:'
 const API_URL = `${IS_HTTPS ? 'https' : 'http'}://${window.location.hostname}:8000`
@@ -35,6 +36,7 @@ const PAGE_TITLES = {
   configuration: 'CONFIGURATION INTEGRITY',
   operations: 'SYSTEM OPERATIONS',
   audit: 'SECURITY AUDIT LOGS',
+  users: 'USERS & LIVE SESSIONS',
 }
 
 const WS_STATUS_LABELS = {
@@ -367,6 +369,13 @@ function App() {
   const [auditActionFilter, setAuditActionFilter] = useState('all')
   const [auditStatusFilter, setAuditStatusFilter] = useState('all')
 
+  // Users & Live Active Frontend Sessions state
+  const [usersList, setUsersList] = useState([])
+  const [activeUsers, setActiveUsers] = useState([])
+  const [usersLoading, setUsersLoading] = useState(false)
+  const [usersNotice, setUsersNotice] = useState('')
+  const [usersError, setUsersError] = useState('')
+
   const [analytics, setAnalytics] = useState(EMPTY_ANALYTICS)
 
   // Refs for WebSocket handler, abort controller, alert deduplication, copy feedback
@@ -477,6 +486,12 @@ function App() {
     setAuditSearch('')
     setAuditActionFilter('all')
     setAuditStatusFilter('all')
+
+    setUsersList([])
+    setActiveUsers([])
+    setUsersLoading(false)
+    setUsersNotice('')
+    setUsersError('')
 
     setAnalytics(EMPTY_ANALYTICS)
     setIsAuthenticated(false)
@@ -863,7 +878,7 @@ function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [summaryAlert, showSaveDashModal, showRuleModal, ruleSubmitting])
 
-  // Global fetchers (keep agents, open alert count, and FIM drift count ready for sidebar badges)
+  // Global fetchers (keep agents, open alert count, FIM drift count, and active users ready for sidebar badges)
   const fetchAgents = useCallback(async () => {
     try {
       const res = await apiFetch(`${API_URL}/agents/`)
@@ -907,11 +922,24 @@ function App() {
     }
   }, [apiFetch])
 
+  const fetchActiveUsers = useCallback(async () => {
+    try {
+      const res = await apiFetch(`${API_URL}/system/active-users`)
+      if (res.ok) {
+        const result = await res.json()
+        setActiveUsers(result.users || [])
+      }
+    } catch (e) {
+      console.error(e)
+    }
+  }, [apiFetch])
+
   useEffect(() => {
     if (!isAuthenticated) return
     fetchAgents()
     fetchAlerts()
     fetchBaselines()
+    fetchActiveUsers()
 
     const timer = setInterval(() => {
       if (!document.hidden) fetchAgents()
@@ -926,7 +954,7 @@ function App() {
       clearInterval(timer)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [isAuthenticated, fetchAgents, fetchAlerts, fetchBaselines])
+  }, [isAuthenticated, fetchAgents, fetchAlerts, fetchBaselines, fetchActiveUsers])
 
   // Real-time WebSocket stream with token auth, exponential backoff reconnect, and live stream status
   useEffect(() => {
@@ -991,6 +1019,8 @@ function App() {
             if (!newAlert.acknowledged) {
               setOpenAlertsCount((c) => (typeof c === 'number' ? c + 1 : 1))
             }
+          } else if (payload.event_type === 'ACTIVE_USERS' && payload.data) {
+            setActiveUsers(payload.data.users || [])
           }
         } catch (err) {
           console.error(err)
@@ -1186,6 +1216,31 @@ function App() {
     }
   }, [apiFetch])
 
+  const fetchUsers = useCallback(async () => {
+    setUsersLoading(true)
+    setUsersError('')
+    try {
+      const tasks = [fetchActiveUsers()]
+      if (userRole === 'admin') {
+        tasks.push(
+          apiFetch(`${API_URL}/auth/users`).then(async (res) => {
+            if (res.ok) {
+              const result = await res.json()
+              setUsersList(result.users || [])
+            } else {
+              setUsersError(await extractErrorDetail(res))
+            }
+          })
+        )
+      }
+      await Promise.all(tasks)
+    } catch (err) {
+      setUsersError(err.message)
+    } finally {
+      setUsersLoading(false)
+    }
+  }, [apiFetch, fetchActiveUsers, userRole])
+
   useEffect(() => {
     if (!isAuthenticated || activePage !== 'dashboard') return
     fetchDashboard()
@@ -1223,6 +1278,11 @@ function App() {
     }
     fetchAuditLogs()
   }, [isAuthenticated, activePage, userRole, fetchAuditLogs])
+
+  useEffect(() => {
+    if (!isAuthenticated || activePage !== 'users') return
+    fetchUsers()
+  }, [isAuthenticated, activePage, fetchUsers])
 
   useEffect(() => {
     if (!isAuthenticated || activePage !== 'configuration') return
@@ -1691,6 +1751,19 @@ function App() {
             >
               <span className="nav-icon">⊞</span>
               <span className="nav-text">Operations</span>
+            </button>
+            <button
+              className={`nav-item ${activePage === 'users' ? 'active' : ''}`}
+              title="Users & Live Sessions"
+              onClick={() => setActivePage('users')}
+            >
+              <span className="nav-icon">◎</span>
+              <span className="nav-text">Users &amp; Live</span>
+              {activeUsers.length > 0 && (
+                <span className="nav-badge" style={{ background: '#16a34a', color: '#fff' }}>
+                  {activeUsers.length}
+                </span>
+              )}
             </button>
             {userRole === 'admin' && (
               <button
@@ -2816,6 +2889,25 @@ function App() {
                 </>
               )}
             </section>
+          )}
+
+          {activePage === 'users' && (
+            <UsersView
+              apiFetch={apiFetch}
+              apiUrl={API_URL}
+              currentUser={currentUser}
+              userRole={userRole}
+              users={usersList}
+              activeUsers={activeUsers}
+              loading={usersLoading}
+              error={usersError}
+              notice={usersNotice}
+              onRefresh={fetchUsers}
+              onSetNotice={setUsersNotice}
+              onSetError={setUsersError}
+              formatPST={formatPST}
+              timeAgo={timeAgo}
+            />
           )}
 
           {activePage === 'audit' && userRole === 'admin' && (

@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from app.api.routes.websocket import manager
 from app.core.dependencies import get_current_user, require_admin
 from app.services.archive_service import (
     get_scheduler_status,
@@ -22,6 +23,13 @@ class ArchiveRunRequest(BaseModel):
     retention_days: Optional[int] = Field(default=None, ge=0, le=3650)
     delete_from_db: bool = Field(default=True)
     max_records: int = Field(default=5000, ge=1, le=50000)
+
+
+@router.get("/active-users")
+async def get_active_frontend_users(user=Depends(get_current_user)):
+    """Return all currently connected frontend users via authenticated WebSocket."""
+    active_users = await manager.get_active_users()
+    return {"users": active_users, "count": len(active_users)}
 
 
 @router.get("/notifications/status")

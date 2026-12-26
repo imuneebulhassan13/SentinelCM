@@ -37,6 +37,8 @@ SEVERITY_COLORS = {
 
 # In-memory cooldown tracker: {(key): last_sent_monotonic_ts}
 _cooldown_cache: Dict[Tuple[str, str, str], float] = {}
+# Keep strong references to background tasks so GC does not drop them
+_bg_tasks: set = set()
 
 
 def _severity_value(alert: Dict[str, Any]) -> Tuple[str, int]:
@@ -54,8 +56,7 @@ def _should_send(alert: Dict[str, Any], bypass_cooldown: bool = False) -> Tuple[
     min_rank = SEVERITY_RANK.get(min_raw, 3)
     sev_label, sev_rank = _severity_value(alert)
 
-    is_correlation = alert.get("alert_type") == "Correlation Alert"
-    if not bypass_cooldown and not is_correlation and sev_rank < min_rank:
+    if not bypass_cooldown and sev_rank < min_rank:
         return False, f"skipped: severity '{sev_label}' below threshold '{settings.ALERT_EMAIL_MIN_SEVERITY}'"
 
     if bypass_cooldown:
@@ -103,8 +104,8 @@ def _build_email_message(alert: Dict[str, Any]) -> EmailMessage:
     subject = _sanitize_header(f"[SentinelCM][{sev_label.upper()}] {title}")
 
     lines: List[str] = [
-        f"SentinelCM Security Alert",
-        f"=" * 40,
+        "SentinelCM Security Alert",
+        "=" * 40,
         f"Severity   : {sev_label}",
         f"Type       : {alert_type}",
         f"Title      : {title}",
@@ -121,7 +122,6 @@ def _build_email_message(alert: Dict[str, Any]) -> EmailMessage:
     lines.extend(["", "Message:", message_text])
     plain_body = "\n".join(lines)
 
-    # Escape every untrusted field to prevent HTML/phishing injection in SOC emails
     esc_title = html.escape(title)
     esc_sev = html.escape(sev_label.upper())
     esc_type = html.escape(alert_type)
@@ -197,7 +197,6 @@ async def _send_smtp(alert: Dict[str, Any]) -> Dict[str, Any]:
         "port": settings.SMTP_PORT,
         "timeout": settings.SMTP_TIMEOUT_SECONDS,
     }
-    # Never enable both implicit TLS (465) and STARTTLS (587) together
     if settings.SMTP_USE_TLS:
         send_kwargs["use_tls"] = True
         send_kwargs["start_tls"] = False
@@ -310,7 +309,9 @@ def schedule_alert_notification(alert: Dict[str, Any]) -> None:
     """Fire-and-forget helper so log ingestion and UDP syslog never block on SMTP."""
     try:
         loop = asyncio.get_running_loop()
-        loop.create_task(notify_alert(dict(alert)))
+        task = loop.create_task(notify_alert(dict(alert)))
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
     except RuntimeError:
         logger.debug("[Notify] No running event loop; skipping async notification")
 

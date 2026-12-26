@@ -1,6 +1,8 @@
 import asyncio
 import os
 import re
+import time
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -12,6 +14,8 @@ from app.services.alert_service import create_alert_from_log
 SYSLOG_HOST = "0.0.0.0"
 SYSLOG_PORT = int(os.getenv("SYSLOG_PORT", "5140"))
 PRI_PATTERN = re.compile(r"^<(\d+)>")
+MAX_SYSLOG_BYTES = 8192
+MAX_PACKETS_PER_SEC_PER_IP = 100
 
 
 def _parse_syslog_level(raw_message: str) -> str:
@@ -29,9 +33,29 @@ def _parse_syslog_level(raw_message: str) -> str:
 class SyslogUDPProtocol(asyncio.DatagramProtocol):
     def __init__(self, loop: asyncio.AbstractEventLoop):
         self.loop = loop
+        self._rate_buckets = defaultdict(deque)
+
+    def _allow_packet(self, ip: str) -> bool:
+        now = time.monotonic()
+        bucket = self._rate_buckets[ip]
+        cutoff = now - 1.0
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if len(bucket) >= MAX_PACKETS_PER_SEC_PER_IP:
+            return False
+        bucket.append(now)
+        if len(self._rate_buckets) > 1024:
+            stale = [k for k, v in self._rate_buckets.items() if not v or v[-1] < cutoff]
+            for k in stale:
+                self._rate_buckets.pop(k, None)
+        return True
 
     def datagram_received(self, data: bytes, addr):
         try:
+            if not self._allow_packet(addr[0]):
+                return
+            if len(data) > MAX_SYSLOG_BYTES:
+                data = data[:MAX_SYSLOG_BYTES]
             raw_message = data.decode("utf-8", errors="replace").strip()
             if not raw_message:
                 return
@@ -65,7 +89,6 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
             except Exception as ws_err:
                 logger.error(f"[Syslog WebSocket Error] {ws_err}")
 
-            # Trigger Correlation Rule Engine & Alerting for UDP Syslog packets
             try:
                 await create_alert_from_log(SimpleNamespace(**log_doc))
             except Exception as alert_err:
