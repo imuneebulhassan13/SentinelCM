@@ -7,6 +7,8 @@ It collects real-time logs and configuration state from **Windows** and **Linux*
 > **Quick Download (Windows):** Download **Windows Agent EXE (`v1.0.0 Stable`)** from [GitHub Releases](https://github.com/imuneebulhassan13/SentinelCM/releases).
 
 
+
+
 | Name | Role / Contribution | GitHub |
 |---|---|---|
 | **Muneeb ul Hassan** | Project Lead, Backend/SIEM, Docker & Agents | [@imuneebulhassan13](https://github.com/imuneebulhassan13) |
