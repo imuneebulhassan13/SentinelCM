@@ -4,10 +4,24 @@ import Login from './login.jsx'
 import { ThreatScoreBadge } from './components/ThreatScoreBadge.jsx'
 import IncidentSummaryModal from './components/IncidentSummaryModal.jsx'
 import DashboardView from './components/DashboardView.jsx'
+import CustomDashboardsView from './components/CustomDashboardsView.jsx'
+import SaveDashboardModal from './components/SaveDashboardModal.jsx'
 
 const API_URL = `http://${window.location.hostname}:8000`
 const WS_URL = `ws://${window.location.hostname}:8000/ws/events`
 const MAILPIT_URL = `http://${window.location.hostname}:8025`
+
+const LOG_RANGE_MS_MAP = {
+  '15m': 900000,
+  '1h': 3600000,
+  '6h': 21600000,
+  '24h': 86400000,
+  '7d': 604800000,
+  '30d': 2592000000,
+}
+
+const KNOWN_LOG_LEVELS = ['all', 'Information', 'Warning', 'Error', 'Critical']
+const KNOWN_LOG_SOURCES = ['all', 'Windows', 'Linux', 'Network', 'FIM Engine', 'FIM_INTEGRITY']
 
 const INITIAL_RULE_FORM = {
   name: '',
@@ -32,6 +46,29 @@ const parseUTC = (dateString) => {
   const hasOffset = /Z$/i.test(rawStr) || /[+-]\d{2}:?\d{2}$/.test(rawStr)
   const dt = new Date(hasOffset ? rawStr : `${rawStr}Z`)
   return isNaN(dt.getTime()) ? new Date(dateString) : dt
+}
+
+const isoToLocalInput = (dateString) => {
+  const dt = parseUTC(dateString)
+  if (!dt || isNaN(dt.getTime())) return ''
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`
+}
+
+const normalizeLogLevel = (lvl) => {
+  if (!lvl || String(lvl).toLowerCase() === 'all') return 'all'
+  const low = String(lvl).toLowerCase()
+  if (low === 'info' || low === 'information') return 'Information'
+  if (low === 'warning' || low === 'warn') return 'Warning'
+  if (low === 'error' || low === 'err') return 'Error'
+  if (low === 'critical' || low === 'crit') return 'Critical'
+  return String(lvl)
+}
+
+const normalizeLogSource = (src) => {
+  if (!src || String(src).toLowerCase() === 'all') return 'all'
+  const match = KNOWN_LOG_SOURCES.find((k) => k.toLowerCase() === String(src).toLowerCase())
+  return match || String(src)
 }
 
 const formatPST = (dateString) => {
@@ -130,8 +167,7 @@ const matchesLiveLogFilters = (newLog, filters, agentsById) => {
       if (!isNaN(endDt.getTime()) && logDt > endDt) return false
     }
   } else if (preset !== 'all') {
-    const msMap = { '15m': 900000, '1h': 3600000, '24h': 86400000, '7d': 604800000 }
-    const span = msMap[preset]
+    const span = LOG_RANGE_MS_MAP[preset]
     if (span && (!logDt || isNaN(logDt.getTime()) || logDt.getTime() < Date.now() - span)) {
       return false
     }
@@ -198,6 +234,10 @@ function App() {
   const [statusNotice, setStatusNotice] = useState('')
   const [activePage, setActivePage] = useState('dashboard')
 
+  // Custom Dashboards integration state
+  const [selectedCustomDashboardId, setSelectedCustomDashboardId] = useState(null)
+  const [showSaveDashModal, setShowSaveDashModal] = useState(false)
+
   const [logs, setLogs] = useState([])
   const [logsLoading, setLogsLoading] = useState(false)
   const [logSearch, setLogSearch] = useState('')
@@ -206,7 +246,7 @@ function App() {
 
   const [logAgent, setLogAgent] = useState('all')
   const [logEventId, setLogEventId] = useState('')
-  const [logRangePreset, setLogRangePreset] = useState('all') // all | 15m | 1h | 24h | 7d | custom
+  const [logRangePreset, setLogRangePreset] = useState('all') // all | 15m | 1h | 6h | 24h | 7d | 30d | custom
   const [logStartTime, setLogStartTime] = useState('')
   const [logEndTime, setLogEndTime] = useState('')
   const [logLimit, setLogLimit] = useState(100)
@@ -263,6 +303,58 @@ function App() {
     top_sources: [],
     timeline_volume: [],
   })
+
+  const customDashboardUser = useMemo(
+    () => (currentUser ? { ...currentUser, role: userRole } : { username: '', role: userRole }),
+    [currentUser, userRole]
+  )
+
+  const handleClearParentSelection = useCallback(() => {
+    setSelectedCustomDashboardId(null)
+  }, [])
+
+  const handleSelectCustomDashboardLog = useCallback((log) => {
+    setSelectedItem({ type: 'log', data: log })
+  }, [])
+
+  const handleOpenDashboardInLogs = useCallback((dash) => {
+    if (!dash) return
+    setLogSearch(dash.search || '')
+    setLogLevel(normalizeLogLevel(dash.level))
+    setLogSource(normalizeLogSource(dash.source))
+    setLogAgent(dash.agent_id && dash.agent_id !== 'all' ? dash.agent_id : 'all')
+    setLogEventId(
+      dash.event_id !== null && dash.event_id !== undefined ? String(dash.event_id) : ''
+    )
+
+    if (dash.time_mode === 'fixed' && (dash.start_time || dash.end_time)) {
+      setLogRangePreset('custom')
+      setLogStartTime(isoToLocalInput(dash.start_time))
+      setLogEndTime(isoToLocalInput(dash.end_time))
+    } else {
+      const rng = dash.relative_range || '24h'
+      const allowed = ['all', ...Object.keys(LOG_RANGE_MS_MAP)]
+      setLogRangePreset(allowed.includes(rng) ? rng : '24h')
+      setLogStartTime('')
+      setLogEndTime('')
+    }
+
+    const lim = Number(dash.log_limit) || 100
+    if (lim <= 100) setLogLimit(100)
+    else if (lim <= 250) setLogLimit(250)
+    else if (lim <= 500) setLogLimit(500)
+    else setLogLimit(1000)
+
+    setActivePage('logs')
+  }, [])
+
+  const handleDashboardSavedFromLogs = useCallback((saved) => {
+    setShowSaveDashModal(false)
+    if (saved?.id) {
+      setSelectedCustomDashboardId(saved.id)
+    }
+    setActivePage('custom-dashboards')
+  }, [])
 
   const agentsMap = useMemo(() => {
     const map = {}
@@ -462,13 +554,17 @@ function App() {
           setSummaryAlert(null)
           return
         }
+        if (showSaveDashModal) {
+          setShowSaveDashModal(false)
+          return
+        }
         setSelectedItem(null)
         setShowRuleModal(false)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [summaryAlert])
+  }, [summaryAlert, showSaveDashModal])
 
   // Keep agents loaded globally so Logs / Alerts / FIM / Dashboard show real Hostnames & Threat Scores
   const fetchAgents = useCallback(async () => {
@@ -557,8 +653,7 @@ function App() {
         if (logStartTime) params.append('start_time', new Date(logStartTime).toISOString())
         if (logEndTime) params.append('end_time', new Date(logEndTime).toISOString())
       } else if (logRangePreset !== 'all') {
-        const msMap = { '15m': 900000, '1h': 3600000, '24h': 86400000, '7d': 604800000 }
-        const span = msMap[logRangePreset]
+        const span = LOG_RANGE_MS_MAP[logRangePreset]
         if (span) {
           params.append('start_time', new Date(Date.now() - span).toISOString())
         }
@@ -1044,7 +1139,9 @@ function App() {
   }
 
   const headerTitle =
-    activePage === 'rules'
+    activePage === 'custom-dashboards'
+      ? 'CUSTOM DASHBOARDS'
+      : activePage === 'rules'
       ? 'CORRELATION RULES'
       : activePage === 'operations'
       ? 'SYSTEM OPERATIONS'
@@ -1071,6 +1168,12 @@ function App() {
               onClick={() => setActivePage('dashboard')}
             >
               <span className="nav-icon">⌂</span> Dashboard
+            </button>
+            <button
+              className={`nav-item ${activePage === 'custom-dashboards' ? 'active' : ''}`}
+              onClick={() => setActivePage('custom-dashboards')}
+            >
+              <span className="nav-icon">◫</span> Custom Dashboards
             </button>
             <button
               className={`nav-item ${activePage === 'logs' ? 'active' : ''}`}
@@ -1140,6 +1243,8 @@ function App() {
               setCurrentUser(null)
               setUserRole('analyst')
               setActivePage('dashboard')
+              setSelectedCustomDashboardId(null)
+              setShowSaveDashModal(false)
               setSelectedItem(null)
               setSummaryAlert(null)
               setOpenAlertsCount(null)
@@ -1209,6 +1314,18 @@ function App() {
             </>
           )}
 
+          {activePage === 'custom-dashboards' && (
+            <CustomDashboardsView
+              apiFetch={apiFetch}
+              apiUrl={API_URL}
+              user={customDashboardUser}
+              selectedIdFromParent={selectedCustomDashboardId}
+              onClearParentSelection={handleClearParentSelection}
+              onOpenInLogs={handleOpenDashboardInLogs}
+              onSelectLog={handleSelectCustomDashboardLog}
+            />
+          )}
+
           {activePage === 'logs' && (
             <section className="logs-page">
               <div className="page-header logs-header-flex">
@@ -1220,6 +1337,13 @@ function App() {
                   </p>
                 </div>
                 <div className="header-actions">
+                  <button
+                    type="button"
+                    className="btn-primary-rule"
+                    onClick={() => setShowSaveDashModal(true)}
+                  >
+                    + Save as Dashboard
+                  </button>
                   <button className="btn-refresh" onClick={fetchLogs}>Refresh</button>
                   <button className="btn-export-csv" onClick={() => exportToCSV(logs)}>Export CSV</button>
                 </div>
@@ -1240,6 +1364,9 @@ function App() {
                   <option value="Warning">Warning</option>
                   <option value="Error">Error</option>
                   <option value="Critical">Critical</option>
+                  {!KNOWN_LOG_LEVELS.includes(logLevel) && (
+                    <option value={logLevel}>{logLevel}</option>
+                  )}
                 </select>
                 <select className="logs-filter" value={logSource} onChange={(e) => setLogSource(e.target.value)}>
                   <option value="all">All Sources</option>
@@ -1248,6 +1375,9 @@ function App() {
                   <option value="Network">Network</option>
                   <option value="FIM Engine">FIM Engine</option>
                   <option value="FIM_INTEGRITY">FIM_INTEGRITY</option>
+                  {!KNOWN_LOG_SOURCES.includes(logSource) && (
+                    <option value={logSource}>{logSource}</option>
+                  )}
                 </select>
                 <select className="logs-filter" value={logAgent} onChange={(e) => setLogAgent(e.target.value)}>
                   <option value="all">All Agents</option>
@@ -1256,6 +1386,9 @@ function App() {
                       {ag.hostname || ag.agent_id}
                     </option>
                   ))}
+                  {logAgent !== 'all' && !agents.some((ag) => ag.agent_id === logAgent) && (
+                    <option value={logAgent}>{logAgent}</option>
+                  )}
                 </select>
                 <input
                   type="number"
@@ -1273,8 +1406,10 @@ function App() {
                   <option value="all">All Time</option>
                   <option value="15m">Last 15m</option>
                   <option value="1h">Last 1h</option>
+                  <option value="6h">Last 6h</option>
                   <option value="24h">Last 24h</option>
                   <option value="7d">Last 7d</option>
+                  <option value="30d">Last 30d</option>
                   <option value="custom">Custom Range</option>
                 </select>
                 <select
@@ -2177,6 +2312,30 @@ function App() {
           )}
         </main>
       </div>
+
+      {/* Save Live Logs Query as Custom Dashboard Modal */}
+      {showSaveDashModal && (
+        <SaveDashboardModal
+          apiFetch={apiFetch}
+          apiUrl={API_URL}
+          isAdmin={userRole === 'admin'}
+          mode="create"
+          initialValues={{
+            search: logSearch,
+            level: logLevel,
+            source: logSource,
+            agent_id: logAgent,
+            event_id: logEventId.trim() || null,
+            time_mode: logRangePreset === 'custom' ? 'fixed' : 'relative',
+            relative_range: logRangePreset === 'custom' ? '24h' : logRangePreset,
+            start_local: logRangePreset === 'custom' ? logStartTime : '',
+            end_local: logRangePreset === 'custom' ? logEndTime : '',
+            log_limit: Math.min(500, Math.max(10, Number(logLimit) || 100)),
+          }}
+          onClose={() => setShowSaveDashModal(false)}
+          onSaved={handleDashboardSavedFromLogs}
+        />
+      )}
 
       {/* Create Correlation Rule Modal (Admin Only) */}
       {showRuleModal && (

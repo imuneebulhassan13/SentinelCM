@@ -3,7 +3,7 @@ import shlex
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import Depends
+
 from app.api.agent_auth import verify_agent_api_key
 
 from fastapi import APIRouter, Depends, Query
@@ -43,6 +43,106 @@ def _tokenize_query(raw_search: str) -> list[str]:
     except ValueError:
         return raw_search.split()
 
+async def build_log_mongo_query(
+    search: Optional[str] = None,
+    level: Optional[str] = None,
+    source: Optional[str] = None,
+    agent_id: Optional[str] = None,
+    event_id: Optional[int] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+) -> dict:
+    """Build reusable MongoDB filter for Live Logs and Saved Custom Dashboards."""
+    agent_col = get_agent_collection()
+    and_clauses = []
+
+    async def resolve_agent_ids(term: str) -> list[str]:
+        safe = re.escape(term)
+        docs = await agent_col.find(
+            {
+                "$or": [
+                    {"agent_id": {"$regex": safe, "$options": "i"}},
+                    {"hostname": {"$regex": safe, "$options": "i"}},
+                ]
+            },
+            {"agent_id": 1},
+        ).to_list(length=50)
+        return [d["agent_id"] for d in docs if d.get("agent_id")]
+
+    if search and search.strip():
+        for token in _tokenize_query(search.strip()):
+            if ":" in token:
+                key, val = token.split(":", 1)
+                k = key.lower().strip()
+                v = val.strip()
+                if not v:
+                    continue
+
+                if k == "level":
+                    and_clauses.append({"level": {"$regex": re.escape(v), "$options": "i"}})
+                elif k == "source":
+                    and_clauses.append({"source": {"$regex": re.escape(v), "$options": "i"}})
+                elif k in ("agent", "agent_id"):
+                    matched_ids = await resolve_agent_ids(v)
+                    if matched_ids:
+                        and_clauses.append({"agent_id": {"$in": matched_ids}})
+                    else:
+                        and_clauses.append({"agent_id": {"$regex": re.escape(v), "$options": "i"}})
+                elif k in ("event", "event_id") and re.fullmatch(r"-?\d+", v):
+                    and_clauses.append({"event_id": int(v)})
+                else:
+                    safe_tok = re.escape(token)
+                    and_clauses.append({
+                        "$or": [
+                            {"log_name": {"$regex": safe_tok, "$options": "i"}},
+                            {"message": {"$regex": safe_tok, "$options": "i"}},
+                            {"agent_id": {"$regex": safe_tok, "$options": "i"}},
+                            {"source": {"$regex": safe_tok, "$options": "i"}},
+                        ]
+                    })
+            else:
+                safe_term = re.escape(token)
+                or_conditions = [
+                    {"log_name": {"$regex": safe_term, "$options": "i"}},
+                    {"message": {"$regex": safe_term, "$options": "i"}},
+                    {"agent_id": {"$regex": safe_term, "$options": "i"}},
+                    {"source": {"$regex": safe_term, "$options": "i"}},
+                ]
+                matched_ids = await resolve_agent_ids(token)
+                if matched_ids:
+                    or_conditions.append({"agent_id": {"$in": matched_ids}})
+                if re.fullmatch(r"-?\d+", token):
+                    or_conditions.append({"event_id": int(token)})
+                and_clauses.append({"$or": or_conditions})
+
+    if level and level.lower() != "all":
+        and_clauses.append({"level": {"$regex": re.escape(level), "$options": "i"}})
+
+    if source and source.lower() != "all":
+        and_clauses.append({"source": {"$regex": re.escape(source), "$options": "i"}})
+
+    if agent_id and agent_id.lower() != "all":
+        matched_ids = await resolve_agent_ids(agent_id)
+        if matched_ids:
+            and_clauses.append({"agent_id": {"$in": matched_ids}})
+        else:
+            and_clauses.append({"agent_id": {"$regex": re.escape(agent_id), "$options": "i"}})
+
+    if event_id is not None:
+        and_clauses.append({"event_id": int(event_id)})
+
+    ts_filter = {}
+    iso_start = _normalize_iso_utc(start_time)
+    iso_end = _normalize_iso_utc(end_time)
+    if iso_start:
+        ts_filter["$gte"] = iso_start
+    if iso_end:
+        ts_filter["$lte"] = iso_end
+    if ts_filter:
+        and_clauses.append({"timestamp": ts_filter})
+
+    return {"$and": and_clauses} if and_clauses else {}
+
 
 class LogIngestSchema(BaseModel):
     agent_id: str
@@ -57,7 +157,7 @@ class LogIngestSchema(BaseModel):
 @router.post("/", dependencies=[Depends(verify_agent_api_key)])
 @router.post("", dependencies=[Depends(verify_agent_api_key)])
 async def receive_log(payload: LogIngestSchema):
-    """Agent ingestion endpoint (kept open for endpoint agents)."""
+    """Authenticated agent ingestion endpoint (requires X-API-Key)."""
     logs_col = get_log_collection()
     now_dt = datetime.now(timezone.utc)
 
@@ -135,97 +235,15 @@ async def get_logs(
     user=Depends(get_current_user),
 ):
     logs_col = get_log_collection()
-    agent_col = get_agent_collection()
-    and_clauses = []
-
-    async def resolve_agent_ids(term: str) -> list[str]:
-        safe = re.escape(term)
-        docs = await agent_col.find(
-            {
-                "$or": [
-                    {"agent_id": {"$regex": safe, "$options": "i"}},
-                    {"hostname": {"$regex": safe, "$options": "i"}},
-                ]
-            },
-            {"agent_id": 1},
-        ).to_list(length=50)
-        return [d["agent_id"] for d in docs if d.get("agent_id")]
-
-    # Parse structured query tokens like: level:error source:fim agent:kali event_id:9001 hosts
-    if search and search.strip():
-        for token in _tokenize_query(search.strip()):
-            if ":" in token:
-                key, val = token.split(":", 1)
-                k = key.lower().strip()
-                v = val.strip()
-                if not v:
-                    continue
-
-                if k == "level":
-                    and_clauses.append({"level": {"$regex": re.escape(v), "$options": "i"}})
-                elif k == "source":
-                    and_clauses.append({"source": {"$regex": re.escape(v), "$options": "i"}})
-                elif k in ("agent", "agent_id"):
-                    matched_ids = await resolve_agent_ids(v)
-                    if matched_ids:
-                        and_clauses.append({"agent_id": {"$in": matched_ids}})
-                    else:
-                        and_clauses.append({"agent_id": {"$regex": re.escape(v), "$options": "i"}})
-                elif k in ("event", "event_id") and re.fullmatch(r"-?\d+", v):
-                    and_clauses.append({"event_id": int(v)})
-                else:
-                    safe_tok = re.escape(token)
-                    and_clauses.append({
-                        "$or": [
-                            {"log_name": {"$regex": safe_tok, "$options": "i"}},
-                            {"message": {"$regex": safe_tok, "$options": "i"}},
-                            {"agent_id": {"$regex": safe_tok, "$options": "i"}},
-                            {"source": {"$regex": safe_tok, "$options": "i"}},
-                        ]
-                    })
-            else:
-                safe_term = re.escape(token)
-                or_conditions = [
-                    {"log_name": {"$regex": safe_term, "$options": "i"}},
-                    {"message": {"$regex": safe_term, "$options": "i"}},
-                    {"agent_id": {"$regex": safe_term, "$options": "i"}},
-                    {"source": {"$regex": safe_term, "$options": "i"}},
-                ]
-                matched_ids = await resolve_agent_ids(token)
-                if matched_ids:
-                    or_conditions.append({"agent_id": {"$in": matched_ids}})
-                if re.fullmatch(r"-?\d+", token):
-                    or_conditions.append({"event_id": int(token)})
-                and_clauses.append({"$or": or_conditions})
-
-    # Dropdown filters
-    if level and level.lower() != "all":
-        and_clauses.append({"level": {"$regex": re.escape(level), "$options": "i"}})
-
-    if source and source.lower() != "all":
-        and_clauses.append({"source": {"$regex": re.escape(source), "$options": "i"}})
-
-    if agent_id and agent_id.lower() != "all":
-        matched_ids = await resolve_agent_ids(agent_id)
-        if matched_ids:
-            and_clauses.append({"agent_id": {"$in": matched_ids}})
-        else:
-            and_clauses.append({"agent_id": {"$regex": re.escape(agent_id), "$options": "i"}})
-
-    if event_id is not None:
-        and_clauses.append({"event_id": int(event_id)})
-
-    ts_filter = {}
-    iso_start = _normalize_iso_utc(start_time)
-    iso_end = _normalize_iso_utc(end_time)
-    if iso_start:
-        ts_filter["$gte"] = iso_start
-    if iso_end:
-        ts_filter["$lte"] = iso_end
-    if ts_filter:
-        and_clauses.append({"timestamp": ts_filter})
-
-    query = {"$and": and_clauses} if and_clauses else {}
+    query = await build_log_mongo_query(
+        search=search,
+        level=level,
+        source=source,
+        agent_id=agent_id,
+        event_id=event_id,
+        start_time=start_time,
+        end_time=end_time,
+    )
     logs = await logs_col.find(query).sort("timestamp", -1).to_list(length=limit)
 
     for log in logs:

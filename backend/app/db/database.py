@@ -23,6 +23,8 @@ async def connect_to_mongo():
         await logs_col.create_index([("timestamp", -1)])
         await logs_col.create_index([("level", 1), ("timestamp", -1)])
         await logs_col.create_index([("agent_id", 1), ("timestamp", -1)])
+        cd_col = database["custom_dashboards"]
+        await cd_col.create_index([("visibility", 1), ("created_by", 1), ("updated_at", -1)])
     except Exception as idx_err:
         logger.warning(f"MongoDB index setup skipped: {idx_err}")
 

@@ -23,6 +23,10 @@ from app.services.archive_service import start_archive_scheduler, stop_archive_s
 from app.services.correlation_service import reload_rules_cache, seed_default_rules
 from app.services.monitor_service import monitor_agents
 from app.services.syslog_service import start_syslog_server
+from app.api.routes.custom_dashboards import (
+    router as custom_dashboards_router,
+    seed_default_custom_dashboards,
+)
 
 
 @asynccontextmanager
@@ -39,6 +43,13 @@ async def lifespan(app: FastAPI):
         logger.info(f"[OK] Correlation Rule Engine initialized ({len(cached)} active rules).")
     except Exception as e:
         logger.error(f"[ERROR] Failed to initialize Correlation Rule Engine: {e}")
+
+    try:
+        seeded_cd = await seed_default_custom_dashboards()
+        if seeded_cd:
+            logger.info(f"[OK] Seeded {seeded_cd} default custom dashboards.")
+    except Exception as e:
+        logger.error(f"[ERROR] Failed to seed default custom dashboards: {e}")
 
     # 3. Start UDP Syslog Server as a non-blocking background task
     syslog_transport = None
@@ -126,7 +137,7 @@ app.include_router(ws_router)
 app.include_router(fim_router)
 app.include_router(analytics.router)
 app.include_router(audit.router)
-
+app.include_router(custom_dashboards_router)
 
 @app.get("/", tags=["Health"])
 async def root():
