@@ -383,6 +383,14 @@ journalctl -u sentinel-agent -f                # Follow live agent logs
 - Rotate `AGENT_API_KEY` and secrets if ever exposed in logs, screenshots, or chat.
 - Distribute `SentinelCMAgent.exe` through [GitHub Releases](https://github.com/imuneebulhassan13/SentinelCM/releases) rather than committing binaries to Git.
 
+## Team & Contributors
+
+| Name | Role / Contribution | GitHub |
+|---|---|---|
+| **Muneeb ul Hassan** | Project Lead, Backend/SIEM, Docker & Agents | [@imuneebulhassan13](https://github.com/imuneebulhassan13) |
+| **Muheeba Naveed** | Frontend / Dashboard / Testing | [@muheebanaveed-creator](https://github.com/muheebanaveed-creator) |
+| **Yamen Basharat** | Agent / Rules / Documentation | [@yamenbasharat](https://github.com/yamenbasharat) |
+
 ## License
 This project is licensed under the **PolyForm Strict License 1.0.0** (see `LICENSE.md`).
 - **Allowed:** Free personal, educational, research, and other non-commercial use.
