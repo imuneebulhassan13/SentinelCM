@@ -78,7 +78,7 @@ When you run `docker compose up -d --build`, these run automatically inside cont
 | Service | Port | Protocol | Purpose |
 |---|---|---|---|
 | FastAPI Backend & WebSocket | `8000` | TCP | REST API, `/docs`, `/ws/events` |
-| React Frontend | `5173` | TCP | SOC Web Dashboard |
+| React Frontend | `3000` | TCP | SOC Web Dashboard |
 | Mailpit Web UI | `8025` | TCP | Inspect test SMTP HTML emails |
 | Syslog Collector | `5140` | UDP | Remote syslog ingestion |
 
