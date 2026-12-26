@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Muneeb ul Hassan
+Copyright (c) 2026 Muneeb ul Hassan, Muheeba Naveed, and Yamen Basharat
 
 # PolyForm Strict License 1.0.0
 
