@@ -86,6 +86,8 @@ When you run `docker compose up -d --build`, these run automatically inside cont
 
 ## Server Setup (Fresh Clone & Run)
 
+## Downlod Windows Agent.exe v1.0.0 Stable From Releases
+
 ### 1. Clone the Repository
 ```bash
 git clone [https://github.com/imuneebulhassan13/SentinelCM.git](https://github.com/imuneebulhassan13/SentinelCM.git)
