@@ -393,5 +393,5 @@ journalctl -u sentinel-agent -f                # Follow live agent logs
 
 ## License
 This project is licensed under the **PolyForm Strict License 1.0.0** (see `LICENSE.md`).
-- **Allowed:** Free personal, educational, research, and other non-commercial use.
-- **Not Allowed:** Redistribution, modification/derivative works, or commercial use without explicit written permission from the author.
+- **Allowed:** Free personal, educational, research, and other noncommercial use.
+- **Not Allowed:** Redistribution, modification/derivative works, or commercial use without explicit written permission from the copyright holders.
