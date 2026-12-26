@@ -1,15 +1,21 @@
 import asyncio
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.api.routes import analytics, audit
 from app.api.routes.agent import router as agent_router
 from app.api.routes.alert import router as alert_router
 from app.api.routes.auth import router as auth_router
 from app.api.routes.config_baseline import router as config_router
+from app.api.routes.custom_dashboards import (
+    router as custom_dashboards_router,
+    seed_default_custom_dashboards,
+)
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.fim import router as fim_router
 from app.api.routes.log import router as log_router
@@ -23,10 +29,6 @@ from app.services.archive_service import start_archive_scheduler, stop_archive_s
 from app.services.correlation_service import reload_rules_cache, seed_default_rules
 from app.services.monitor_service import monitor_agents
 from app.services.syslog_service import start_syslog_server
-from app.api.routes.custom_dashboards import (
-    router as custom_dashboards_router,
-    seed_default_custom_dashboards,
-)
 
 
 @asynccontextmanager
@@ -90,6 +92,15 @@ async def lifespan(app: FastAPI):
     await close_mongo_connection()
 
 
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        return response
+
+
 app = FastAPI(
     title=getattr(settings, "APP_NAME", "SentinelCM SIEM Platform API"),
     version=getattr(settings, "APP_VERSION", "2.0.0"),
@@ -116,12 +127,23 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 
+app.add_middleware(SecurityHeadersMiddleware)
+
+allowed_origins = [
+    o.strip()
+    for o in os.getenv(
+        "CORS_ALLOWED_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^https?://.*$",
+    allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 # Registered API Routers
@@ -138,6 +160,7 @@ app.include_router(fim_router)
 app.include_router(analytics.router)
 app.include_router(audit.router)
 app.include_router(custom_dashboards_router)
+
 
 @app.get("/", tags=["Health"])
 async def root():

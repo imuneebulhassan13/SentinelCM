@@ -131,6 +131,13 @@ const extractErrorDetail = async (response) => {
   return detail
 }
 
+// Neutralize spreadsheet formula injection (=, +, -, @, tab, CR)
+const csvSafeCell = (value) => {
+  const raw = value === undefined || value === null ? '' : String(value)
+  const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
+  return `"${neutralized.replace(/"/g, '""')}"`
+}
+
 const describeRuleConditions = (rule) => {
   const parts = []
   if (rule.match_source) parts.push(`source="${rule.match_source}"`)
@@ -477,10 +484,7 @@ function App() {
     const csvRows = [headers.join(',')]
 
     for (const row of dataList) {
-      const values = headers.map((header) => {
-        const val = row[header] === undefined || row[header] === null ? '' : row[header]
-        return `"${String(val).replace(/"/g, '""')}"`
-      })
+      const values = headers.map((header) => csvSafeCell(row[header]))
       csvRows.push(values.join(','))
     }
 
@@ -495,27 +499,23 @@ function App() {
     URL.revokeObjectURL(url)
   }
 
-  const apiFetch = useCallback(
-    async (url, options = {}) => {
-      const token = localStorage.getItem('token')
-      const response = await fetch(url, {
-        ...options,
-        headers: {
-          ...options.headers,
-          Authorization: `Bearer ${token}`,
-          'x-user-role': userRole,
-        },
-      })
+  const apiFetch = useCallback(async (url, options = {}) => {
+    const token = localStorage.getItem('token')
+    const response = await fetch(url, {
+      ...options,
+      headers: {
+        ...options.headers,
+        Authorization: `Bearer ${token}`,
+      },
+    })
 
-      if (response.status === 401) {
-        localStorage.removeItem('token')
-        setIsAuthenticated(false)
-        throw new Error('Session expired.')
-      }
-      return response
-    },
-    [userRole]
-  )
+    if (response.status === 401) {
+      localStorage.removeItem('token')
+      setIsAuthenticated(false)
+      throw new Error('Session expired.')
+    }
+    return response
+  }, [])
 
   const checkSession = useCallback(() => {
     const token = localStorage.getItem('token')
@@ -586,39 +586,70 @@ function App() {
     return () => clearInterval(timer)
   }, [isAuthenticated, fetchAgents])
 
-  // Real-time WebSocket stream with full filter + time-range matching, dedupe, and row cap
+  // Real-time WebSocket stream with token auth, exponential backoff reconnect, and filter matching
   useEffect(() => {
     if (!isAuthenticated) return
-    const socket = new WebSocket(WS_URL)
+    let socket = null
+    let reconnectTimer = null
+    let cancelled = false
+    let attempt = 0
 
-    socket.onmessage = (event) => {
-      try {
-        const payload = JSON.parse(event.data)
-        if (payload.event_type === 'NEW_LOG' && payload.data) {
-          const newLog = payload.data
-          const currentFilters = filtersRef.current
-          if (!matchesLiveLogFilters(newLog, currentFilters, agentsMapRef.current)) return
-          const maxRows = Math.max(100, Number(currentFilters.logLimit) || 100)
-          setLogs((prev) => {
-            if (newLog._id && prev.some((l) => l._id === newLog._id)) return prev
-            return [newLog, ...prev]
-              .sort((a, b) => (parseUTC(b.timestamp) || 0) - (parseUTC(a.timestamp) || 0))
-              .slice(0, maxRows)
-          })
-        } else if (payload.event_type === 'NEW_ALERT' && payload.data) {
-          const newAlert = payload.data
-          setAlerts((prev) => {
-            if (newAlert._id && prev.some((a) => a._id === newAlert._id)) return prev
-            return [newAlert, ...prev].slice(0, 200)
-          })
+    const connect = () => {
+      if (cancelled) return
+      const token = localStorage.getItem('token')
+      if (!token) return
+
+      const wsUrlWithAuth = `${WS_URL}?token=${encodeURIComponent(token)}`
+      socket = new WebSocket(wsUrlWithAuth)
+
+      socket.onopen = () => {
+        attempt = 0
+      }
+
+      socket.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data)
+          if (payload.event_type === 'NEW_LOG' && payload.data) {
+            const newLog = payload.data
+            const currentFilters = filtersRef.current
+            if (!matchesLiveLogFilters(newLog, currentFilters, agentsMapRef.current)) return
+            const maxRows = Math.max(100, Number(currentFilters.logLimit) || 100)
+            setLogs((prev) => {
+              if (newLog._id && prev.some((l) => l._id === newLog._id)) return prev
+              return [newLog, ...prev]
+                .sort((a, b) => (parseUTC(b.timestamp) || 0) - (parseUTC(a.timestamp) || 0))
+                .slice(0, maxRows)
+            })
+          } else if (payload.event_type === 'NEW_ALERT' && payload.data) {
+            const newAlert = payload.data
+            setAlerts((prev) => {
+              if (newAlert._id && prev.some((a) => a._id === newAlert._id)) return prev
+              return [newAlert, ...prev].slice(0, 200)
+            })
+          }
+        } catch (err) {
+          console.error(err)
         }
-      } catch (err) {
-        console.error(err)
+      }
+
+      socket.onclose = (ev) => {
+        if (cancelled || ev.code === 1008) return // 1008 = Policy Violation (auth failed)
+        const delay = Math.min(30000, 1000 * Math.pow(2, attempt))
+        attempt += 1
+        reconnectTimer = setTimeout(connect, delay)
+      }
+
+      socket.onerror = () => {
+        if (socket && socket.readyState === WebSocket.OPEN) socket.close()
       }
     }
 
+    connect()
+
     return () => {
-      if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+      cancelled = true
+      if (reconnectTimer) clearTimeout(reconnectTimer)
+      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
         socket.close()
       }
     }
