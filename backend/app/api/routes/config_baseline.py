@@ -3,11 +3,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from app.core.dependencies import get_current_user
 from app.models.config_baseline import get_baseline_collection
 from app.schemas.config_baseline import ConfigBaselineCreate
+from app.api.agent_auth import verify_agent_api_key
 
 router = APIRouter(prefix="/config", tags=["Configuration Baseline"])
 
 
-@router.post("/baseline")
+@router.post("/baseline", dependencies=[Depends(verify_agent_api_key)])
 async def save_baseline(data: ConfigBaselineCreate):
     baselines = get_baseline_collection()
 
@@ -43,7 +44,7 @@ async def save_baseline(data: ConfigBaselineCreate):
     }
 
 
-@router.get("/baseline")
+@router.get("/baseline", dependencies=[Depends(verify_agent_api_key)])
 async def get_baselines(agent_id: Optional[str] = None):
     baselines = get_baseline_collection()
 

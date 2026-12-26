@@ -144,6 +144,12 @@ def load_config(config_path: Optional[str], server_override: Optional[str]) -> D
     if server_override:
         cfg["server_url"] = server_override.strip()
 
+    env_key = os.getenv("AGENT_API_KEY", "").strip()
+    if env_key:
+        cfg["api_key"] = env_key
+    raw_key = str(cfg.get("api_key", "") or "").strip()
+    cfg["api_key"] = "" if raw_key == "<AGENT_API_KEY>" else raw_key
+    
     cfg["server_url"] = str(cfg["server_url"]).rstrip("/")
     parsed = urlparse(cfg["server_url"])
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -190,12 +196,27 @@ def get_os_pretty_name() -> str:
 
 
 class SentinelClient:
-    def __init__(self, server_url: str, queue_file: Path, timeout: int, max_queue_size: int):
+    def __init__(
+        self,
+        server_url: str,
+        queue_file: Path,
+        timeout: int,
+        max_queue_size: int,
+        api_key: str = "",
+    ):
         self.base_url = server_url.rstrip("/")
         self.queue_file = queue_file
         self.timeout = max(1, int(timeout))
         self.max_queue_size = max(50, int(max_queue_size))
         self.session = requests.Session()
+        clean_key = (api_key or "").strip()
+        if clean_key:
+            self.session.headers.update({"X-API-Key": clean_key})
+        else:
+            print(
+                "[API Auth Warning] No api_key configured (requests will fail with 401).",
+                flush=True,
+            )
         self._queue_lock = threading.Lock()
         self._queue: List[Dict[str, Any]] = self._load_queue()
 
@@ -222,6 +243,18 @@ class SentinelClient:
             resp = self.session.post(url, json=payload, timeout=self.timeout)
             resp.raise_for_status()
             return resp.json() if resp.content else {}
+        except requests.HTTPError as exc:
+            code = exc.response.status_code if exc.response is not None else None
+            if code in (401, 403):
+                print(f"[API Auth Error] {code} from {url} — verify api_key / AGENT_API_KEY", flush=True)
+                return None
+            if code in (400, 422):
+                print(f"[API Error] Rejected payload ({code}) at {url}: {exc}", flush=True)
+                return None
+            print(f"[API Warning] {url}: {exc}", flush=True)
+            if queue_on_fail:
+                self._enqueue(endpoint, payload)
+            return None
         except Exception as exc:
             print(f"[API Warning] {url}: {exc}", flush=True)
             if queue_on_fail:
@@ -244,6 +277,17 @@ class SentinelClient:
                 resp = self.session.post(url, json=payload, timeout=self.timeout)
                 resp.raise_for_status()
                 sent += 1
+            except requests.HTTPError as exc:
+                code = exc.response.status_code if exc.response is not None else None
+                if code in (401, 403):
+                    print("[API Auth Error] Auth failed while flushing queue — pausing flush", flush=True)
+                    failed = pending[idx:]
+                    break
+                if code in (400, 422):
+                    print(f"[Queue Drop] Rejected payload ({code}) at {url}", flush=True)
+                    continue
+                failed = pending[idx:]
+                break
             except Exception:
                 failed = pending[idx:]
                 break
@@ -831,6 +875,7 @@ def main() -> int:
     client = SentinelClient(
         server_url=cfg["server_url"],
         queue_file=queue_file,
+        api_key=cfg.get("api_key", ""),
         timeout=int(cfg.get("request_timeout_seconds", 5)),
         max_queue_size=int(cfg.get("max_queue_size", 2000)),
     )

@@ -1,5 +1,6 @@
 {
   "server_url": "http://<SERVER_IP_OR_HOST>:8000",
+  "api_key": "<AGENT_API_KEY>",
   "agent_version": "2.0.0-linux",
   "state_file": "/var/lib/sentinelcm-agent/state.json",
   "queue_file": "/var/lib/sentinelcm-agent/queue.json",

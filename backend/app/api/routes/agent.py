@@ -2,6 +2,8 @@ from datetime import datetime, timezone
 from typing import Optional
 import uuid
 
+from fastapi import Depends
+from app.api.agent_auth import verify_agent_api_key
 from fastapi import APIRouter, Depends, HTTPException, Header
 from pydantic import BaseModel
 
@@ -118,7 +120,7 @@ async def get_all_agents(
     return {"agents": formatted_agents, "fleet_risk": threat_data["fleet"]}
 
 
-@router.post("/register")
+@router.post("/register", dependencies=[Depends(verify_agent_api_key)])
 async def register_agent(payload: RegisterAgentRequest):
     """Register a new endpoint agent or re-sync existing agent metadata."""
     agents_col = get_agent_collection()
@@ -176,7 +178,7 @@ async def register_agent(payload: RegisterAgentRequest):
     return {"agent_id": new_agent_id, "message": "Agent registered successfully"}
 
 
-@router.post("/heartbeat")
+@router.post("/heartbeat", dependencies=[Depends(verify_agent_api_key)])
 async def receive_heartbeat(payload: HeartbeatRequest):
     """Receive heartbeat from a registered agent. Rejects unregistered IDs so the agent re-registers."""
     agent_id = (payload.agent_id or "").strip()

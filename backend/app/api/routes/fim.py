@@ -4,6 +4,9 @@ from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, HTTPException
 
+from fastapi import Depends
+from app.api.agent_auth import verify_agent_api_key
+
 from app.core.dependencies import get_current_user, require_admin
 from app.db.database import get_database
 from app.models.alert import get_alert_collection
@@ -40,8 +43,8 @@ async def get_fim_baselines(user=Depends(get_current_user)):
     return {"baselines": baselines}
 
 
-@router.post("/check")
-@router.post("/check/")
+@router.post("/check", dependencies=[Depends(verify_agent_api_key)])
+@router.post("/check/", dependencies=[Depends(verify_agent_api_key)])
 async def check_fim_integrity(payload: dict):
     """Agent endpoint: create baseline v1, detect drift, or fulfill pending restore."""
     agent_id = payload.get("agent_id")

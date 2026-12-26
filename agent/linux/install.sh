@@ -8,10 +8,18 @@ SERVICE_FILE="/etc/systemd/system/sentinel-agent.service"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 SERVER_URL=""
+API_KEY="${AGENT_API_KEY:-}"
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --server|-s)
-      SERVER_URL="${2:-}"
+      [[ $# -lt 2 ]] && { echo "[ERROR] Missing value for $1"; exit 1; }
+      SERVER_URL="$2"
+      shift 2
+      ;;
+    --api-key|-k)
+      [[ $# -lt 2 ]] && { echo "[ERROR] Missing value for $1"; exit 1; }
+      API_KEY="$2"
       shift 2
       ;;
     --uninstall)
@@ -24,7 +32,7 @@ while [[ $# -gt 0 ]]; do
       exit 0
       ;;
     *)
-      echo "Usage: sudo bash install.sh --server http://<SERVER_LAN_IP>:8000 | --uninstall"
+      echo "Usage: sudo bash install.sh --server http://<SERVER_LAN_IP>:8000 [--api-key <KEY>] | --uninstall"
       exit 1
       ;;
   esac
@@ -44,6 +52,25 @@ if [[ -n "$SERVER_URL" ]]; then
     echo "[ERROR] server_url must start with http:// or https://"
     exit 1
   fi
+fi
+
+EXISTING_KEY=""
+if [[ -f "$CONFIG_DIR/config.json" ]]; then
+  EXISTING_KEY="$(python3 - "$CONFIG_DIR/config.json" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        val = str(json.load(f).get("api_key", "")).strip()
+    print("" if val in ("", "<AGENT_API_KEY>") else val)
+except Exception:
+    print("")
+PY
+)"
+fi
+
+if [[ -z "$API_KEY" && -z "$EXISTING_KEY" ]]; then
+  read -r -s -p "Enter SentinelCM AGENT_API_KEY: " API_KEY
+  echo ""
 fi
 
 echo "[1/5] Checking Python 3 & venv..."
@@ -76,18 +103,22 @@ python3 -m venv "$INSTALL_DIR/venv"
 echo "[4/5] Configuring $CONFIG_DIR/config.json..."
 if [[ ! -f "$CONFIG_DIR/config.json" ]]; then
   cp "$SCRIPT_DIR/config.example.json" "$CONFIG_DIR/config.json"
+  chmod 600 "$CONFIG_DIR/config.json"
 fi
-if [[ -n "$SERVER_URL" ]]; then
-  python3 - "$CONFIG_DIR/config.json" "$SERVER_URL" <<'PY'
-import json, sys
-path, url = sys.argv[1], sys.argv[2].rstrip("/")
+NEW_SERVER_URL="$SERVER_URL" NEW_API_KEY="$API_KEY" python3 - "$CONFIG_DIR/config.json" <<'PY'
+import json, os, sys
+path = sys.argv[1]
 with open(path, "r", encoding="utf-8") as f:
     cfg = json.load(f)
-cfg["server_url"] = url
+url = os.environ.get("NEW_SERVER_URL", "").strip()
+key = os.environ.get("NEW_API_KEY", "").strip()
+if url:
+    cfg["server_url"] = url.rstrip("/")
+if key:
+    cfg["api_key"] = key
 with open(path, "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2)
 PY
-fi
 chmod 600 "$CONFIG_DIR/config.json"
 
 echo "[5/5] Installing & starting systemd service..."

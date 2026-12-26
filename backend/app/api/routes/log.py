@@ -3,6 +3,9 @@ import shlex
 from datetime import datetime, timezone
 from typing import Optional
 
+from fastapi import Depends
+from app.api.agent_auth import verify_agent_api_key
+
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
@@ -51,8 +54,8 @@ class LogIngestSchema(BaseModel):
     timestamp: Optional[str] = None
 
 
-@router.post("/")
-@router.post("")
+@router.post("/", dependencies=[Depends(verify_agent_api_key)])
+@router.post("", dependencies=[Depends(verify_agent_api_key)])
 async def receive_log(payload: LogIngestSchema):
     """Agent ingestion endpoint (kept open for endpoint agents)."""
     logs_col = get_log_collection()

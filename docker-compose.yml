@@ -50,6 +50,7 @@ services:
       - ARCHIVE_DIR=/app/archives
       - ARCHIVE_RETENTION_DAYS=${ARCHIVE_RETENTION_DAYS:-7}
       - ARCHIVE_INTERVAL_HOURS=${ARCHIVE_INTERVAL_HOURS:-24}
+      - AGENT_API_KEY=${AGENT_API_KEY:-}
     volumes:
       - ./archives:/app/archives
     depends_on:

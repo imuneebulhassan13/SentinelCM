@@ -3,7 +3,11 @@ import os
 from datetime import datetime
 import requests
 
-API_URL = "http://127.0.0.1:8000"
+from config.config import SERVER_URL, AGENT_API_KEY
+
+
+def _auth_headers() -> dict:
+    return {"X-API-Key": AGENT_API_KEY} if AGENT_API_KEY else {}
 
 
 def calculate_sha256(file_path: str) -> str:
@@ -43,11 +47,15 @@ def create_file_baseline(agent_id: str, target_file_path: str):
         "timestamp": current_time,
     }
 
+    base_url = SERVER_URL.rstrip("/")
     try:
         response = requests.post(
-            f"{API_URL}/config/baseline", json=payload, timeout=5
+            f"{base_url}/config/baseline",
+            json=payload,
+            headers=_auth_headers(),
+            timeout=5,
         )
-        if response.status_code == 200:
+        if response.status_code in (200, 201):
             res_data = response.json()
             msg = res_data.get("message", "Saved successfully")
             version = res_data.get("version", 1)
@@ -74,13 +82,19 @@ def check_config_drift(agent_id: str, target_file_path: str):
 
     abs_path = os.path.abspath(target_file_path)
     current_hash = calculate_sha256(abs_path)
+    base_url = SERVER_URL.rstrip("/")
 
     try:
         response = requests.get(
-            f"{API_URL}/config/baseline?agent_id={agent_id}", timeout=5
+            f"{base_url}/config/baseline",
+            params={"agent_id": agent_id},
+            headers=_auth_headers(),
+            timeout=5,
         )
         if response.status_code != 200:
-            print("[Drift Check Error] Could not fetch baseline from backend")
+            print(
+                f"[Drift Check Error] Could not fetch baseline ({response.status_code})"
+            )
             return False
 
         baselines = response.json().get("baselines", [])
@@ -114,11 +128,18 @@ def check_config_drift(agent_id: str, target_file_path: str):
             }
 
             log_res = requests.post(
-                f"{API_URL}/logs/", json=drift_log, timeout=5
+                f"{base_url}/logs/",
+                json=drift_log,
+                headers=_auth_headers(),
+                timeout=5,
             )
-            if log_res.status_code == 200:
+            if log_res.ok:
                 print(
                     "[Drift Check] High severity security alert sent to SIEM engine!\n"
+                )
+            else:
+                print(
+                    f"[Drift Check Error] Failed to send alert ({log_res.status_code})"
                 )
             return True
         else:
