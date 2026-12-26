@@ -7,9 +7,10 @@ import DashboardView from './components/DashboardView.jsx'
 import CustomDashboardsView from './components/CustomDashboardsView.jsx'
 import SaveDashboardModal from './components/SaveDashboardModal.jsx'
 
-const API_URL = `http://${window.location.hostname}:8000`
-const WS_URL = `ws://${window.location.hostname}:8000/ws/events`
-const MAILPIT_URL = `http://${window.location.hostname}:8025`
+const IS_HTTPS = window.location.protocol === 'https:'
+const API_URL = `${IS_HTTPS ? 'https' : 'http'}://${window.location.hostname}:8000`
+const WS_URL = `${IS_HTTPS ? 'wss' : 'ws'}://${window.location.hostname}:8000/ws/events`
+const MAILPIT_URL = `${IS_HTTPS ? 'https' : 'http'}://${window.location.hostname}:8025`
 
 const LOG_RANGE_MS_MAP = {
   '15m': 900000,
@@ -22,6 +23,33 @@ const LOG_RANGE_MS_MAP = {
 
 const KNOWN_LOG_LEVELS = ['all', 'Information', 'Warning', 'Error', 'Critical']
 const KNOWN_LOG_SOURCES = ['all', 'Windows', 'Linux', 'Network', 'FIM Engine', 'FIM_INTEGRITY']
+const STRUCTURED_QUERY_KEYS = new Set(['level', 'source', 'agent', 'agent_id', 'event', 'event_id'])
+
+const PAGE_TITLES = {
+  dashboard: 'DASHBOARD',
+  'custom-dashboards': 'CUSTOM DASHBOARDS',
+  logs: 'LIVE LOGS',
+  alerts: 'SECURITY ALERTS',
+  rules: 'CORRELATION RULES',
+  agents: 'MONITORED AGENTS',
+  configuration: 'CONFIGURATION INTEGRITY',
+  operations: 'SYSTEM OPERATIONS',
+  audit: 'SECURITY AUDIT LOGS',
+}
+
+const WS_STATUS_LABELS = {
+  connected: 'Live Stream Online',
+  connecting: 'Connecting...',
+  reconnecting: 'Reconnecting...',
+  disconnected: 'Stream Offline',
+}
+
+const EMPTY_ANALYTICS = {
+  total_logs: 0,
+  severity_distribution: [],
+  top_sources: [],
+  timeline_volume: [],
+}
 
 const INITIAL_RULE_FORM = {
   name: '',
@@ -40,19 +68,33 @@ const INITIAL_RULE_FORM = {
   enabled: true,
 }
 
-const parseUTC = (dateString) => {
-  if (!dateString) return null
-  const rawStr = String(dateString).trim().replace(' ', 'T')
+const parseUTC = (dateValue) => {
+  if (dateValue === null || dateValue === undefined || dateValue === '') return null
+  if (dateValue instanceof Date) return isNaN(dateValue.getTime()) ? null : dateValue
+  if (typeof dateValue === 'number' && Number.isFinite(dateValue)) {
+    const ms = dateValue < 1e12 ? dateValue * 1000 : dateValue
+    const dt = new Date(ms)
+    return isNaN(dt.getTime()) ? null : dt
+  }
+  const rawStr = String(dateValue).trim().replace(' ', 'T')
   const hasOffset = /Z$/i.test(rawStr) || /[+-]\d{2}:?\d{2}$/.test(rawStr)
   const dt = new Date(hasOffset ? rawStr : `${rawStr}Z`)
-  return isNaN(dt.getTime()) ? new Date(dateString) : dt
+  if (!isNaN(dt.getTime())) return dt
+  const fallback = new Date(dateValue)
+  return isNaN(fallback.getTime()) ? null : fallback
 }
 
 const isoToLocalInput = (dateString) => {
   const dt = parseUTC(dateString)
-  if (!dt || isNaN(dt.getTime())) return ''
+  if (!dt) return ''
   const pad = (n) => String(n).padStart(2, '0')
   return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`
+}
+
+const toSafeISO = (localStr) => {
+  if (!localStr) return null
+  const dt = new Date(localStr)
+  return isNaN(dt.getTime()) ? null : dt.toISOString()
 }
 
 const normalizeLogLevel = (lvl) => {
@@ -71,9 +113,17 @@ const normalizeLogSource = (src) => {
   return match || String(src)
 }
 
+const getSeverityClass = (sevRaw) => {
+  const low = String(sevRaw || '').toLowerCase()
+  if (low === 'critical' || low === 'crit') return 'critical'
+  if (low === 'high' || low === 'error' || low === 'err') return 'high'
+  if (low === 'low' || low === 'info' || low === 'information') return 'low'
+  return 'medium'
+}
+
 const formatPST = (dateString) => {
   const dt = parseUTC(dateString)
-  if (!dt || isNaN(dt.getTime())) return 'N/A'
+  if (!dt) return 'N/A'
   return dt.toLocaleString('en-PK', {
     timeZone: 'Asia/Karachi',
     hour12: true,
@@ -88,7 +138,7 @@ const formatPST = (dateString) => {
 
 const timeAgo = (dateString) => {
   const dt = parseUTC(dateString)
-  if (!dt || isNaN(dt.getTime())) return ''
+  if (!dt) return ''
   const secs = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000))
   if (secs < 60) return `${secs}s ago`
   const mins = Math.floor(secs / 60)
@@ -106,14 +156,16 @@ const formatBytes = (bytes) => {
   return `${(num / (1024 * 1024)).toFixed(2)} MB`
 }
 
+const getItemId = (item) => item?._id || item?.id || ''
+
 const getFimStatusBadge = (base) => {
   if (base.status === 'restore_required') {
-    return { label: 'Restore Queued', cls: 'restore_required', isDrifted: false }
+    return { label: 'Restore Queued', cls: 'restore_required', isDrifted: false, key: 'restore_required' }
   }
   if (base.drift === true || base.status === 'Drift Detected' || base.status === 'drift_detected') {
-    return { label: 'Drift Detected', cls: 'error', isDrifted: true }
+    return { label: 'Drift Detected', cls: 'error', isDrifted: true, key: 'drifted' }
   }
-  return { label: base.status || 'In Sync', cls: 'information', isDrifted: false }
+  return { label: base.status || 'In Sync', cls: 'information', isDrifted: false, key: 'synced' }
 }
 
 const extractErrorDetail = async (response) => {
@@ -131,9 +183,12 @@ const extractErrorDetail = async (response) => {
   return detail
 }
 
-// Neutralize spreadsheet formula injection (=, +, -, @, tab, CR)
+// Neutralize spreadsheet formula injection (=, +, -, @, tab, CR) and serialize objects cleanly
 const csvSafeCell = (value) => {
-  const raw = value === undefined || value === null ? '' : String(value)
+  let raw = ''
+  if (value !== undefined && value !== null) {
+    raw = typeof value === 'object' ? JSON.stringify(value) : String(value)
+  }
   const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
   return `"${neutralized.replace(/"/g, '""')}"`
 }
@@ -164,7 +219,7 @@ const matchesLiveLogFilters = (newLog, filters, agentsById) => {
   // 1. Respect active time window so live WS events do not pollute historical Custom Range queries
   const logDt = parseUTC(newLog.timestamp)
   if (preset === 'custom') {
-    if (!logDt || isNaN(logDt.getTime())) return false
+    if (!logDt) return false
     if (startStr) {
       const startDt = new Date(startStr)
       if (!isNaN(startDt.getTime()) && logDt < startDt) return false
@@ -175,7 +230,7 @@ const matchesLiveLogFilters = (newLog, filters, agentsById) => {
     }
   } else if (preset !== 'all') {
     const span = LOG_RANGE_MS_MAP[preset]
-    if (span && (!logDt || isNaN(logDt.getTime()) || logDt.getTime() < Date.now() - span)) {
+    if (span && (!logDt || logDt.getTime() < Date.now() - span)) {
       return false
     }
   }
@@ -186,9 +241,9 @@ const matchesLiveLogFilters = (newLog, filters, agentsById) => {
   if (agFilter !== 'all' && newLog.agent_id !== agFilter) return false
   if (evFilter.trim() && String(newLog.event_id ?? '') !== evFilter.trim()) return false
 
-  // 3. Structured query token matcher
+  // 3. Structured query token matcher (supports quoted values like source:"FIM Engine")
   if (s.trim()) {
-    const tokens = s.match(/(?:[^\s"]+|"[^"]*")+/g) || []
+    const tokens = s.match(/[a-zA-Z0-9_]+:"[^"]*"|"[^"]*"|[^\s"]+/g) || []
     const hostname = (agentsById[newLog.agent_id]?.hostname || '').toLowerCase()
     const levelLow = String(newLog.level || '').toLowerCase()
     const sourceLow = String(newLog.source || '').toLowerCase()
@@ -198,21 +253,17 @@ const matchesLiveLogFilters = (newLog, filters, agentsById) => {
 
     for (const rawTok of tokens) {
       const colonIdx = rawTok.indexOf(':')
-      if (colonIdx > 0 && !rawTok.startsWith('"')) {
-        const key = rawTok.slice(0, colonIdx).toLowerCase()
+      const key = colonIdx > 0 && !rawTok.startsWith('"') ? rawTok.slice(0, colonIdx).toLowerCase() : ''
+
+      if (key && STRUCTURED_QUERY_KEYS.has(key)) {
         const val = rawTok.slice(colonIdx + 1).replace(/"/g, '').trim().toLowerCase()
         if (!val) continue
-        if (key === 'level') {
-          if (!levelLow.includes(val)) return false
-        } else if (key === 'source') {
-          if (!sourceLow.includes(val)) return false
-        } else if (key === 'agent' || key === 'agent_id') {
-          if (!agentLow.includes(val) && !hostname.includes(val)) return false
-        } else if (key === 'event' || key === 'event_id') {
-          if (eventStr !== val) return false
-        } else if (!hay.includes(rawTok.replace(/"/g, '').toLowerCase())) {
+        if (key === 'level' && !levelLow.includes(val)) return false
+        if (key === 'source' && !sourceLow.includes(val)) return false
+        if ((key === 'agent' || key === 'agent_id') && !agentLow.includes(val) && !hostname.includes(val)) {
           return false
         }
+        if ((key === 'event' || key === 'event_id') && eventStr !== val) return false
       } else if (!hay.includes(rawTok.replace(/"/g, '').toLowerCase())) {
         return false
       }
@@ -222,42 +273,43 @@ const matchesLiveLogFilters = (newLog, filters, agentsById) => {
   return true
 }
 
-const AUDIT_GRID_STYLE = {
-  display: 'grid',
-  gridTemplateColumns: '175px 100px 180px 150px 95px 125px minmax(180px, 1fr)',
-  gap: '12px',
-  alignItems: 'center',
-  minWidth: '960px',
-}
-
 function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false)
   const [authChecking, setAuthChecking] = useState(true)
   const [userRole, setUserRole] = useState('analyst')
   const [currentUser, setCurrentUser] = useState(null)
+  const [wsStatus, setWsStatus] = useState('disconnected')
 
   const [data, setData] = useState(null)
   const [error, setError] = useState(null)
   const [statusNotice, setStatusNotice] = useState('')
+  const [statusError, setStatusError] = useState('')
+  const [restoringKey, setRestoringKey] = useState('')
   const [activePage, setActivePage] = useState('dashboard')
 
   // Custom Dashboards integration state
   const [selectedCustomDashboardId, setSelectedCustomDashboardId] = useState(null)
   const [showSaveDashModal, setShowSaveDashModal] = useState(false)
 
+  // Live Logs state (with debounced query & pause/resume stream)
   const [logs, setLogs] = useState([])
   const [logsLoading, setLogsLoading] = useState(false)
+  const [logsError, setLogsError] = useState('')
   const [logSearch, setLogSearch] = useState('')
+  const [debouncedLogSearch, setDebouncedLogSearch] = useState('')
   const [logLevel, setLogLevel] = useState('all')
   const [logSource, setLogSource] = useState('all')
-
   const [logAgent, setLogAgent] = useState('all')
   const [logEventId, setLogEventId] = useState('')
+  const [debouncedLogEventId, setDebouncedLogEventId] = useState('')
   const [logRangePreset, setLogRangePreset] = useState('all') // all | 15m | 1h | 6h | 24h | 7d | 30d | custom
   const [logStartTime, setLogStartTime] = useState('')
   const [logEndTime, setLogEndTime] = useState('')
   const [logLimit, setLogLimit] = useState(100)
+  const [liveStreamPaused, setLiveStreamPaused] = useState(false)
+  const [pausedLogCount, setPausedLogCount] = useState(0)
 
+  // Alerts state
   const [alerts, setAlerts] = useState([])
   const [openAlertsCount, setOpenAlertsCount] = useState(null)
   const [alertsNotice, setAlertsNotice] = useState('')
@@ -267,10 +319,19 @@ function App() {
   const [alertSeverityFilter, setAlertSeverityFilter] = useState('all')
   const [alertAgentFilter, setAlertAgentFilter] = useState('all')
 
+  // Assets & FIM state + filters
   const [agents, setAgents] = useState([])
+  const [agentSearch, setAgentSearch] = useState('')
+  const [agentStatusFilter, setAgentStatusFilter] = useState('all')
+
   const [baselines, setBaselines] = useState([])
+  const [fimSearch, setFimSearch] = useState('')
+  const [fimStatusFilter, setFimStatusFilter] = useState('all')
+
+  // Modals
   const [selectedItem, setSelectedItem] = useState(null)
   const [summaryAlert, setSummaryAlert] = useState(null)
+  const [copiedJson, setCopiedJson] = useState(false)
 
   // Correlation Rules state
   const [rules, setRules] = useState([])
@@ -278,6 +339,8 @@ function App() {
   const [rulesLoading, setRulesLoading] = useState(false)
   const [rulesNotice, setRulesNotice] = useState('')
   const [rulesError, setRulesError] = useState('')
+  const [ruleSearch, setRuleSearch] = useState('')
+  const [ruleStatusFilter, setRuleStatusFilter] = useState('all')
   const [showRuleModal, setShowRuleModal] = useState(false)
   const [ruleForm, setRuleForm] = useState(INITIAL_RULE_FORM)
   const [ruleFormError, setRuleFormError] = useState('')
@@ -304,12 +367,154 @@ function App() {
   const [auditActionFilter, setAuditActionFilter] = useState('all')
   const [auditStatusFilter, setAuditStatusFilter] = useState('all')
 
-  const [analytics, setAnalytics] = useState({
-    total_logs: 0,
-    severity_distribution: [],
-    top_sources: [],
-    timeline_volume: [],
+  const [analytics, setAnalytics] = useState(EMPTY_ANALYTICS)
+
+  // Refs for WebSocket handler, abort controller, alert deduplication, copy feedback
+  const filtersRef = useRef({
+    logSearch: '',
+    logLevel: 'all',
+    logSource: 'all',
+    logAgent: 'all',
+    logEventId: '',
+    logRangePreset: 'all',
+    logStartTime: '',
+    logEndTime: '',
+    logLimit: 100,
   })
+  const agentsMapRef = useRef({})
+  const livePausedRef = useRef(false)
+  const seenAlertIdsRef = useRef(new Set())
+  const logsAbortRef = useRef(null)
+  const copyTimerRef = useRef(null)
+
+  const resetAppState = useCallback(() => {
+    if (logsAbortRef.current) {
+      logsAbortRef.current.abort()
+      logsAbortRef.current = null
+    }
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
+    }
+    seenAlertIdsRef.current = new Set()
+
+    setCurrentUser(null)
+    setUserRole('analyst')
+    setWsStatus('disconnected')
+    setData(null)
+    setError(null)
+    setStatusNotice('')
+    setStatusError('')
+    setRestoringKey('')
+    setActivePage('dashboard')
+    setSelectedCustomDashboardId(null)
+    setShowSaveDashModal(false)
+
+    setLogs([])
+    setLogsLoading(false)
+    setLogsError('')
+    setLogSearch('')
+    setDebouncedLogSearch('')
+    setLogLevel('all')
+    setLogSource('all')
+    setLogAgent('all')
+    setLogEventId('')
+    setDebouncedLogEventId('')
+    setLogRangePreset('all')
+    setLogStartTime('')
+    setLogEndTime('')
+    setLogLimit(100)
+    setLiveStreamPaused(false)
+    setPausedLogCount(0)
+
+    setAlerts([])
+    setOpenAlertsCount(null)
+    setAlertsNotice('')
+    setAlertsError('')
+    setAlertSearch('')
+    setAlertStatusFilter('all')
+    setAlertSeverityFilter('all')
+    setAlertAgentFilter('all')
+
+    setAgents([])
+    setAgentSearch('')
+    setAgentStatusFilter('all')
+    setBaselines([])
+    setFimSearch('')
+    setFimStatusFilter('all')
+
+    setSelectedItem(null)
+    setSummaryAlert(null)
+    setCopiedJson(false)
+
+    setRules([])
+    setRulesEngine(null)
+    setRulesLoading(false)
+    setRulesNotice('')
+    setRulesError('')
+    setRuleSearch('')
+    setRuleStatusFilter('all')
+    setShowRuleModal(false)
+    setRuleForm(INITIAL_RULE_FORM)
+    setRuleFormError('')
+    setRuleSubmitting(false)
+
+    setOpsNotif(null)
+    setOpsScheduler(null)
+    setOpsArchives([])
+    setOpsLoading(false)
+    setOpsTesting(false)
+    setOpsArchiving(false)
+    setOpsDownloading('')
+    setOpsNotice('')
+    setOpsError('')
+    setArchiveRetentionDays(7)
+    setArchiveDeleteDb(false)
+
+    setAuditLogs([])
+    setAuditLoading(false)
+    setAuditError('')
+    setAuditSearch('')
+    setAuditActionFilter('all')
+    setAuditStatusFilter('all')
+
+    setAnalytics(EMPTY_ANALYTICS)
+    setIsAuthenticated(false)
+  }, [])
+
+  // Debounce text inputs in Live Logs so every keystroke doesn't spam the backend
+  useEffect(() => {
+    if (!logSearch) {
+      setDebouncedLogSearch('')
+      return
+    }
+    const timer = setTimeout(() => setDebouncedLogSearch(logSearch), 300)
+    return () => clearTimeout(timer)
+  }, [logSearch])
+
+  useEffect(() => {
+    if (!logEventId) {
+      setDebouncedLogEventId('')
+      return
+    }
+    const timer = setTimeout(() => setDebouncedLogEventId(logEventId), 300)
+    return () => clearTimeout(timer)
+  }, [logEventId])
+
+  useEffect(() => {
+    livePausedRef.current = liveStreamPaused
+  }, [liveStreamPaused])
+
+  useEffect(() => {
+    setCopiedJson(false)
+  }, [selectedItem])
+
+  useEffect(() => {
+    return () => {
+      if (logsAbortRef.current) logsAbortRef.current.abort()
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    }
+  }, [])
 
   const customDashboardUser = useMemo(
     () => (currentUser ? { ...currentUser, role: userRole } : { username: '', role: userRole }),
@@ -326,13 +531,17 @@ function App() {
 
   const handleOpenDashboardInLogs = useCallback((dash) => {
     if (!dash) return
-    setLogSearch(dash.search || '')
+    const nextSearch = dash.search || ''
+    const nextEventId =
+      dash.event_id !== null && dash.event_id !== undefined ? String(dash.event_id) : ''
+
+    setLogSearch(nextSearch)
+    setDebouncedLogSearch(nextSearch)
     setLogLevel(normalizeLogLevel(dash.level))
     setLogSource(normalizeLogSource(dash.source))
     setLogAgent(dash.agent_id && dash.agent_id !== 'all' ? dash.agent_id : 'all')
-    setLogEventId(
-      dash.event_id !== null && dash.event_id !== undefined ? String(dash.event_id) : ''
-    )
+    setLogEventId(nextEventId)
+    setDebouncedLogEventId(nextEventId)
 
     if (dash.time_mode === 'fixed' && (dash.start_time || dash.end_time)) {
       setLogRangePreset('custom')
@@ -352,6 +561,8 @@ function App() {
     else if (lim <= 500) setLogLimit(500)
     else setLogLimit(1000)
 
+    setLiveStreamPaused(false)
+    setPausedLogCount(0)
     setActivePage('logs')
   }, [])
 
@@ -370,20 +581,6 @@ function App() {
     }
     return map
   }, [agents])
-
-  // Keep latest filter values and agents map available inside the persistent WebSocket handler
-  const filtersRef = useRef({
-    logSearch: '',
-    logLevel: 'all',
-    logSource: 'all',
-    logAgent: 'all',
-    logEventId: '',
-    logRangePreset: 'all',
-    logStartTime: '',
-    logEndTime: '',
-    logLimit: 100,
-  })
-  const agentsMapRef = useRef({})
 
   useEffect(() => {
     filtersRef.current = {
@@ -414,6 +611,11 @@ function App() {
     return { ...data.security, top_risk_agents: top }
   }, [data, agentsMap])
 
+  const fimDriftCount = useMemo(
+    () => baselines.filter((base) => getFimStatusBadge(base).isDrifted).length,
+    [baselines]
+  )
+
   const filteredAlerts = useMemo(() => {
     const q = alertSearch.trim().toLowerCase()
     return alerts.filter((alert) => {
@@ -433,12 +635,67 @@ function App() {
     })
   }, [alerts, alertSearch, alertStatusFilter, alertSeverityFilter, alertAgentFilter, agentsMap])
 
+  const alertSeverityOptions = useMemo(() => {
+    const base = ['Critical', 'High', 'Medium', 'Low']
+    const set = new Set(base.map((s) => s.toLowerCase()))
+    const extras = []
+    for (const a of alerts) {
+      const raw = a.severity || a.level
+      if (raw && !set.has(String(raw).toLowerCase())) {
+        set.add(String(raw).toLowerCase())
+        extras.push(String(raw))
+      }
+    }
+    return [...base, ...extras]
+  }, [alerts])
+
   const hasActiveAlertFilters = Boolean(
     alertSearch.trim() ||
       alertStatusFilter !== 'all' ||
       alertSeverityFilter !== 'all' ||
       alertAgentFilter !== 'all'
   )
+
+  const filteredAgents = useMemo(() => {
+    const q = agentSearch.trim().toLowerCase()
+    return agents.filter((ag) => {
+      const isOnline = (ag.status || '').toLowerCase() === 'online'
+      if (agentStatusFilter === 'online' && !isOnline) return false
+      if (agentStatusFilter === 'offline' && isOnline) return false
+      if (q) {
+        const hay = `${ag.hostname || ''} ${ag.agent_id || ''} ${ag.ip_address || ''} ${ag.os || ''} ${ag.risk_level || ''}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }, [agents, agentSearch, agentStatusFilter])
+
+  const filteredBaselines = useMemo(() => {
+    const q = fimSearch.trim().toLowerCase()
+    return baselines.filter((base) => {
+      const badge = getFimStatusBadge(base)
+      if (fimStatusFilter !== 'all' && badge.key !== fimStatusFilter) return false
+      if (q) {
+        const hostname = agentsMap[base.agent_id]?.hostname || ''
+        const hay = `${base.file_path || base.filename || ''} ${base.agent_id || ''} ${hostname} ${base.hash || ''} ${badge.label}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }, [baselines, fimSearch, fimStatusFilter, agentsMap])
+
+  const filteredRules = useMemo(() => {
+    const q = ruleSearch.trim().toLowerCase()
+    return rules.filter((rule) => {
+      if (ruleStatusFilter === 'enabled' && !rule.enabled) return false
+      if (ruleStatusFilter === 'disabled' && rule.enabled) return false
+      if (q) {
+        const hay = `${rule.name || ''} ${rule.description || ''} ${rule.mitre_id || ''} ${rule.mitre_tactic || ''} ${rule.match_source || ''} ${rule.keyword || ''} ${rule.severity || ''}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }, [rules, ruleSearch, ruleStatusFilter])
 
   const auditActionOptions = useMemo(() => {
     const set = new Set()
@@ -464,6 +721,10 @@ function App() {
     })
   }, [auditLogs, auditSearch, auditActionFilter, auditStatusFilter])
 
+  const hasActiveAuditFilters = Boolean(
+    auditSearch.trim() || auditActionFilter !== 'all' || auditStatusFilter !== 'all'
+  )
+
   const getAgentLabel = (agentId) => {
     if (!agentId) return { name: 'N/A', sub: '' }
     const found = agentsMap[agentId]
@@ -472,7 +733,7 @@ function App() {
     return { name: shortId, sub: '' }
   }
 
-  const exportToCSV = (dataList, filename = 'sentinelcm_export.csv') => {
+  const exportToCSV = (dataList, prefix = 'sentinelcm_export') => {
     if (!dataList || dataList.length === 0) return
     const keySet = new Set()
     dataList.forEach((row) => {
@@ -488,6 +749,10 @@ function App() {
       csvRows.push(values.join(','))
     }
 
+    const filename = prefix.endsWith('.csv')
+      ? prefix
+      : `${prefix}_${new Date().toISOString().slice(0, 10)}.csv`
+
     const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
@@ -499,28 +764,55 @@ function App() {
     URL.revokeObjectURL(url)
   }
 
-  const apiFetch = useCallback(async (url, options = {}) => {
-    const token = localStorage.getItem('token')
-    const response = await fetch(url, {
-      ...options,
-      headers: {
-        ...options.headers,
-        Authorization: `Bearer ${token}`,
-      },
-    })
-
-    if (response.status === 401) {
-      localStorage.removeItem('token')
-      setIsAuthenticated(false)
-      throw new Error('Session expired.')
+  const handleCopyJson = async (payload) => {
+    const text = JSON.stringify(payload, null, 2)
+    try {
+      await navigator.clipboard.writeText(text)
+    } catch {
+      const textarea = document.createElement('textarea')
+      textarea.value = text
+      textarea.style.position = 'fixed'
+      textarea.style.opacity = '0'
+      document.body.appendChild(textarea)
+      textarea.select()
+      document.execCommand('copy')
+      document.body.removeChild(textarea)
     }
-    return response
-  }, [])
+    setCopiedJson(true)
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = setTimeout(() => setCopiedJson(false), 1800)
+  }
+
+  const apiFetch = useCallback(
+    async (url, options = {}) => {
+      const token = localStorage.getItem('token')
+      if (!token) {
+        resetAppState()
+        throw new Error('Session expired.')
+      }
+
+      const response = await fetch(url, {
+        ...options,
+        headers: {
+          ...options.headers,
+          Authorization: `Bearer ${token}`,
+        },
+      })
+
+      if (response.status === 401) {
+        localStorage.removeItem('token')
+        resetAppState()
+        throw new Error('Session expired.')
+      }
+      return response
+    },
+    [resetAppState]
+  )
 
   const checkSession = useCallback(() => {
     const token = localStorage.getItem('token')
     if (!token) {
-      setIsAuthenticated(false)
+      resetAppState()
       setAuthChecking(false)
       return
     }
@@ -532,16 +824,18 @@ function App() {
         if (res.ok) {
           const userData = await res.json()
           setCurrentUser(userData)
-          if (userData.role) setUserRole(userData.role.toLowerCase())
+          setUserRole(userData.role ? userData.role.toLowerCase() : 'analyst')
           setIsAuthenticated(true)
         } else {
           localStorage.removeItem('token')
-          setIsAuthenticated(false)
+          resetAppState()
         }
       })
-      .catch(() => setIsAuthenticated(false))
+      .catch(() => {
+        resetAppState()
+      })
       .finally(() => setAuthChecking(false))
-  }, [])
+  }, [resetAppState])
 
   useEffect(() => {
     checkSession()
@@ -558,15 +852,18 @@ function App() {
           setShowSaveDashModal(false)
           return
         }
+        if (showRuleModal && !ruleSubmitting) {
+          setShowRuleModal(false)
+          return
+        }
         setSelectedItem(null)
-        setShowRuleModal(false)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [summaryAlert, showSaveDashModal])
+  }, [summaryAlert, showSaveDashModal, showRuleModal, ruleSubmitting])
 
-  // Keep agents loaded globally so Logs / Alerts / FIM / Dashboard show real Hostnames & Threat Scores
+  // Global fetchers (keep agents, open alert count, and FIM drift count ready for sidebar badges)
   const fetchAgents = useCallback(async () => {
     try {
       const res = await apiFetch(`${API_URL}/agents/`)
@@ -579,16 +876,64 @@ function App() {
     }
   }, [apiFetch])
 
+  const fetchAlerts = useCallback(async () => {
+    try {
+      const res = await apiFetch(`${API_URL}/alerts/`)
+      if (res.ok) {
+        const result = await res.json()
+        const fetched = result.alerts || result || []
+        seenAlertIdsRef.current = new Set(fetched.map(getItemId).filter(Boolean))
+        setAlerts(fetched)
+        if (typeof result.open_count === 'number') {
+          setOpenAlertsCount(result.open_count)
+        } else {
+          setOpenAlertsCount(fetched.filter((a) => !a.acknowledged).length)
+        }
+      }
+    } catch (e) {
+      console.error(e)
+    }
+  }, [apiFetch])
+
+  const fetchBaselines = useCallback(async () => {
+    try {
+      const res = await apiFetch(`${API_URL}/fim/baselines`)
+      if (res.ok) {
+        const result = await res.json()
+        setBaselines(result.baselines || result || [])
+      }
+    } catch (e) {
+      console.error(e)
+    }
+  }, [apiFetch])
+
   useEffect(() => {
     if (!isAuthenticated) return
     fetchAgents()
-    const timer = setInterval(fetchAgents, 5000)
-    return () => clearInterval(timer)
-  }, [isAuthenticated, fetchAgents])
+    fetchAlerts()
+    fetchBaselines()
 
-  // Real-time WebSocket stream with token auth, exponential backoff reconnect, and filter matching
+    const timer = setInterval(() => {
+      if (!document.hidden) fetchAgents()
+    }, 5000)
+
+    const onVisibility = () => {
+      if (!document.hidden) fetchAgents()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [isAuthenticated, fetchAgents, fetchAlerts, fetchBaselines])
+
+  // Real-time WebSocket stream with token auth, exponential backoff reconnect, and live stream status
   useEffect(() => {
-    if (!isAuthenticated) return
+    if (!isAuthenticated) {
+      setWsStatus('disconnected')
+      return
+    }
     let socket = null
     let reconnectTimer = null
     let cancelled = false
@@ -597,13 +942,19 @@ function App() {
     const connect = () => {
       if (cancelled) return
       const token = localStorage.getItem('token')
-      if (!token) return
+      if (!token) {
+        setWsStatus('disconnected')
+        return
+      }
 
+      setWsStatus(attempt === 0 ? 'connecting' : 'reconnecting')
       const wsUrlWithAuth = `${WS_URL}?token=${encodeURIComponent(token)}`
       socket = new WebSocket(wsUrlWithAuth)
 
       socket.onopen = () => {
+        if (cancelled) return
         attempt = 0
+        setWsStatus('connected')
       }
 
       socket.onmessage = (event) => {
@@ -613,19 +964,33 @@ function App() {
             const newLog = payload.data
             const currentFilters = filtersRef.current
             if (!matchesLiveLogFilters(newLog, currentFilters, agentsMapRef.current)) return
+
+            if (livePausedRef.current) {
+              setPausedLogCount((c) => c + 1)
+              return
+            }
+
+            const newId = getItemId(newLog)
             const maxRows = Math.max(100, Number(currentFilters.logLimit) || 100)
             setLogs((prev) => {
-              if (newLog._id && prev.some((l) => l._id === newLog._id)) return prev
+              if (newId && prev.some((l) => getItemId(l) === newId)) return prev
               return [newLog, ...prev]
                 .sort((a, b) => (parseUTC(b.timestamp) || 0) - (parseUTC(a.timestamp) || 0))
                 .slice(0, maxRows)
             })
           } else if (payload.event_type === 'NEW_ALERT' && payload.data) {
             const newAlert = payload.data
+            const alertId = getItemId(newAlert)
+            if (alertId && seenAlertIdsRef.current.has(alertId)) return
+            if (alertId) seenAlertIdsRef.current.add(alertId)
+
             setAlerts((prev) => {
-              if (newAlert._id && prev.some((a) => a._id === newAlert._id)) return prev
+              if (alertId && prev.some((a) => getItemId(a) === alertId)) return prev
               return [newAlert, ...prev].slice(0, 200)
             })
+            if (!newAlert.acknowledged) {
+              setOpenAlertsCount((c) => (typeof c === 'number' ? c + 1 : 1))
+            }
           }
         } catch (err) {
           console.error(err)
@@ -633,7 +998,12 @@ function App() {
       }
 
       socket.onclose = (ev) => {
-        if (cancelled || ev.code === 1008) return // 1008 = Policy Violation (auth failed)
+        if (cancelled) return
+        if (ev.code === 1008) {
+          setWsStatus('disconnected')
+          return // 1008 = Policy Violation (auth failed)
+        }
+        setWsStatus('reconnecting')
         const delay = Math.min(30000, 1000 * Math.pow(2, attempt))
         attempt += 1
         reconnectTimer = setTimeout(connect, delay)
@@ -662,76 +1032,88 @@ function App() {
         apiFetch(`${API_URL}/dashboard/summary`),
         apiFetch(`${API_URL}/analytics/summary`),
       ])
-      if (sumRes.ok) setData(await sumRes.json())
+      if (sumRes.ok) {
+        setData(await sumRes.json())
+      } else {
+        setError(await extractErrorDetail(sumRes))
+      }
       if (anaRes.ok) setAnalytics(await anaRes.json())
     } catch (err) {
       setError(err.message)
     }
   }, [apiFetch])
 
-  const fetchLogs = useCallback(async () => {
-    setLogsLoading(true)
-    try {
-      const params = new URLSearchParams()
-      if (logSearch.trim()) params.append('search', logSearch.trim())
-      if (logLevel !== 'all') params.append('level', logLevel)
-      if (logSource !== 'all') params.append('source', logSource)
-      if (logAgent !== 'all') params.append('agent_id', logAgent)
-      if (logEventId.trim()) params.append('event_id', logEventId.trim())
-      params.append('limit', String(logLimit))
-
-      if (logRangePreset === 'custom') {
-        if (logStartTime) params.append('start_time', new Date(logStartTime).toISOString())
-        if (logEndTime) params.append('end_time', new Date(logEndTime).toISOString())
-      } else if (logRangePreset !== 'all') {
-        const span = LOG_RANGE_MS_MAP[logRangePreset]
-        if (span) {
-          params.append('start_time', new Date(Date.now() - span).toISOString())
-        }
+  const fetchLogs = useCallback(
+    async (overrides = null) => {
+      if (logsAbortRef.current) {
+        logsAbortRef.current.abort()
       }
+      const controller = new AbortController()
+      logsAbortRef.current = controller
 
-      const res = await apiFetch(`${API_URL}/logs/${params.toString() ? `?${params.toString()}` : ''}`)
-      if (res.ok) {
-        const result = await res.json()
-        const rawLogs = result.logs || result || []
-        const sorted = [...rawLogs].sort(
-          (a, b) => (parseUTC(b.timestamp) || 0) - (parseUTC(a.timestamp) || 0)
+      const searchVal = overrides?.search !== undefined ? overrides.search : debouncedLogSearch
+      const eventIdVal = overrides?.eventId !== undefined ? overrides.eventId : debouncedLogEventId
+
+      setLogsLoading(true)
+      setLogsError('')
+      try {
+        const params = new URLSearchParams()
+        if (searchVal.trim()) params.append('search', searchVal.trim())
+        if (logLevel !== 'all') params.append('level', logLevel)
+        if (logSource !== 'all') params.append('source', logSource)
+        if (logAgent !== 'all') params.append('agent_id', logAgent)
+        if (eventIdVal.trim()) params.append('event_id', eventIdVal.trim())
+        params.append('limit', String(logLimit))
+
+        if (logRangePreset === 'custom') {
+          const isoStart = toSafeISO(logStartTime)
+          const isoEnd = toSafeISO(logEndTime)
+          if (isoStart) params.append('start_time', isoStart)
+          if (isoEnd) params.append('end_time', isoEnd)
+        } else if (logRangePreset !== 'all') {
+          const span = LOG_RANGE_MS_MAP[logRangePreset]
+          if (span) {
+            params.append('start_time', new Date(Date.now() - span).toISOString())
+          }
+        }
+
+        const res = await apiFetch(
+          `${API_URL}/logs/${params.toString() ? `?${params.toString()}` : ''}`,
+          { signal: controller.signal }
         )
-        setLogs(sorted)
-      }
-    } catch (e) {
-      console.error(e)
-    } finally {
-      setLogsLoading(false)
-    }
-  }, [apiFetch, logSearch, logLevel, logSource, logAgent, logEventId, logRangePreset, logStartTime, logEndTime, logLimit])
-
-  const fetchAlerts = useCallback(async () => {
-    try {
-      const res = await apiFetch(`${API_URL}/alerts/`)
-      if (res.ok) {
-        const result = await res.json()
-        setAlerts(result.alerts || result || [])
-        if (typeof result.open_count === 'number') {
-          setOpenAlertsCount(result.open_count)
+        if (res.ok) {
+          const result = await res.json()
+          const rawLogs = result.logs || result || []
+          const sorted = [...rawLogs].sort(
+            (a, b) => (parseUTC(b.timestamp) || 0) - (parseUTC(a.timestamp) || 0)
+          )
+          setLogs(sorted)
+          setPausedLogCount(0)
+        } else {
+          setLogsError(await extractErrorDetail(res))
+        }
+      } catch (err) {
+        if (err.name === 'AbortError') return
+        setLogsError(err.message)
+      } finally {
+        if (logsAbortRef.current === controller) {
+          setLogsLoading(false)
         }
       }
-    } catch (e) {
-      console.error(e)
-    }
-  }, [apiFetch])
-
-  const fetchBaselines = useCallback(async () => {
-    try {
-      const res = await apiFetch(`${API_URL}/fim/baselines`)
-      if (res.ok) {
-        const result = await res.json()
-        setBaselines(result.baselines || result || [])
-      }
-    } catch (e) {
-      console.error(e)
-    }
-  }, [apiFetch])
+    },
+    [
+      apiFetch,
+      debouncedLogSearch,
+      logLevel,
+      logSource,
+      logAgent,
+      debouncedLogEventId,
+      logRangePreset,
+      logStartTime,
+      logEndTime,
+      logLimit,
+    ]
+  )
 
   const fetchRules = useCallback(async () => {
     setRulesLoading(true)
@@ -761,10 +1143,11 @@ function App() {
         apiFetch(`${API_URL}/system/archives`),
       ])
 
+      const errors = []
       if (notifRes.ok) {
         setOpsNotif(await notifRes.json())
       } else {
-        setOpsError(await extractErrorDetail(notifRes))
+        errors.push(await extractErrorDetail(notifRes))
       }
 
       if (archRes.ok) {
@@ -772,7 +1155,11 @@ function App() {
         setOpsScheduler(archData.scheduler || null)
         setOpsArchives(archData.archives || [])
       } else {
-        setOpsError(await extractErrorDetail(archRes))
+        errors.push(await extractErrorDetail(archRes))
+      }
+
+      if (errors.length > 0) {
+        setOpsError(errors.join(' · '))
       }
     } catch (err) {
       setOpsError(err.message)
@@ -802,6 +1189,10 @@ function App() {
   useEffect(() => {
     if (!isAuthenticated || activePage !== 'dashboard') return
     fetchDashboard()
+    const timer = setInterval(() => {
+      if (!document.hidden) fetchDashboard()
+    }, 15000)
+    return () => clearInterval(timer)
   }, [isAuthenticated, activePage, fetchDashboard])
 
   useEffect(() => {
@@ -836,13 +1227,18 @@ function App() {
   useEffect(() => {
     if (!isAuthenticated || activePage !== 'configuration') return
     fetchBaselines()
-    const timer = setInterval(fetchBaselines, 4000)
+    const timer = setInterval(() => {
+      if (!document.hidden) fetchBaselines()
+    }, 4000)
     return () => clearInterval(timer)
   }, [isAuthenticated, activePage, fetchBaselines])
 
   const handleRestore = async (e, agentId, filePath) => {
-    e.stopPropagation()
+    if (e) e.stopPropagation()
+    const key = `${agentId}::${filePath}`
+    setRestoringKey(key)
     setStatusNotice('')
+    setStatusError('')
     try {
       const res = await apiFetch(`${API_URL}/fim/restore`, {
         method: 'POST',
@@ -851,18 +1247,27 @@ function App() {
       })
       if (res.ok) {
         setStatusNotice(`Restore command queued for ${filePath}`)
+        setSelectedItem((prev) =>
+          prev?.type === 'fim' &&
+          prev.data?.agent_id === agentId &&
+          (prev.data?.file_path || prev.data?.filename) === filePath
+            ? { ...prev, data: { ...prev.data, status: 'restore_required', drift: false } }
+            : prev
+        )
         fetchBaselines()
       } else {
-        setStatusNotice(`Restore failed (${res.status})`)
+        setStatusError(await extractErrorDetail(res))
       }
     } catch (err) {
-      setStatusNotice(`Restore error: ${err.message}`)
+      setStatusError(`Restore error: ${err.message}`)
+    } finally {
+      setRestoringKey('')
     }
   }
 
   const handleAcknowledgeAlert = async (e, alert) => {
-    e.stopPropagation()
-    const alertId = alert?._id || alert?.id
+    if (e) e.stopPropagation()
+    const alertId = getItemId(alert)
     if (!alertId) return
 
     setAlertsNotice('')
@@ -874,10 +1279,13 @@ function App() {
       if (res.ok) {
         setAlertsNotice(`Alert acknowledged: "${alert.title || alert.log_name || alertId}"`)
         setAlerts((prev) =>
-          prev.map((a) => (a._id === alertId ? { ...a, acknowledged: true } : a))
+          prev.map((a) => (getItemId(a) === alertId ? { ...a, acknowledged: true } : a))
         )
+        if (!alert.acknowledged) {
+          setOpenAlertsCount((c) => (typeof c === 'number' ? Math.max(0, c - 1) : 0))
+        }
         setSelectedItem((prev) =>
-          prev?.type === 'alert' && prev.data?._id === alertId
+          prev?.type === 'alert' && getItemId(prev.data) === alertId
             ? { ...prev, data: { ...prev.data, acknowledged: true } }
             : prev
         )
@@ -961,9 +1369,9 @@ function App() {
       match_level: ruleForm.match_level.trim() || null,
       match_event_id: parsedEventId,
       keyword: ruleForm.keyword.trim() || null,
-      threshold: Math.max(1, parseInt(ruleForm.threshold, 10) || 1),
-      window_seconds: Math.max(1, parseInt(ruleForm.window_seconds, 10) || 60),
-      cooldown_seconds: Math.max(0, parseInt(ruleForm.cooldown_seconds, 10) || 0),
+      threshold: Math.min(1000, Math.max(1, parseInt(ruleForm.threshold, 10) || 1)),
+      window_seconds: Math.min(86400, Math.max(1, parseInt(ruleForm.window_seconds, 10) || 60)),
+      cooldown_seconds: Math.min(86400, Math.max(0, parseInt(ruleForm.cooldown_seconds, 10) || 0)),
       group_by_agent: Boolean(ruleForm.group_by_agent),
       mitre_id: ruleForm.mitre_id.trim() || null,
       mitre_tactic: ruleForm.mitre_tactic.trim() || null,
@@ -993,16 +1401,23 @@ function App() {
   }
 
   const handleToggleRule = async (e, rule) => {
-    e.stopPropagation()
+    if (e) e.stopPropagation()
+    const ruleId = getItemId(rule)
+    if (!ruleId) return
     setRulesNotice('')
     setRulesError('')
     try {
-      const res = await apiFetch(`${API_URL}/rules/${rule._id}/toggle`, {
+      const res = await apiFetch(`${API_URL}/rules/${encodeURIComponent(ruleId)}/toggle`, {
         method: 'PATCH',
       })
       if (res.ok) {
         const updated = await res.json()
         setRulesNotice(`"${updated.name}" is now ${updated.enabled ? 'ENABLED' : 'DISABLED'}.`)
+        setSelectedItem((prev) =>
+          prev?.type === 'rule' && getItemId(prev.data) === ruleId
+            ? { ...prev, data: { ...prev.data, ...updated } }
+            : prev
+        )
         fetchRules()
       } else {
         setRulesError(await extractErrorDetail(res))
@@ -1013,7 +1428,9 @@ function App() {
   }
 
   const handleDeleteRule = async (e, rule) => {
-    e.stopPropagation()
+    if (e) e.stopPropagation()
+    const ruleId = getItemId(rule)
+    if (!ruleId) return
     const warn = rule.is_builtin
       ? `Delete built-in rule "${rule.name}"? You can recreate it later.`
       : `Delete correlation rule "${rule.name}"?`
@@ -1022,12 +1439,12 @@ function App() {
     setRulesNotice('')
     setRulesError('')
     try {
-      const res = await apiFetch(`${API_URL}/rules/${rule._id}`, {
+      const res = await apiFetch(`${API_URL}/rules/${encodeURIComponent(ruleId)}`, {
         method: 'DELETE',
       })
       if (res.ok) {
         setRulesNotice(`Deleted rule "${rule.name}".`)
-        if (selectedItem?.type === 'rule' && selectedItem.data?._id === rule._id) {
+        if (selectedItem?.type === 'rule' && getItemId(selectedItem.data) === ruleId) {
           setSelectedItem(null)
         }
         fetchRules()
@@ -1058,7 +1475,9 @@ function App() {
             result.webhook?.status === 'sent'
               ? ` · Webhook HTTP ${result.webhook.http_status}`
               : ''
-          setOpsNotice(`Test notification delivered (${smtpInfo}${whInfo}). Check Mailpit UI to inspect HTML email.`)
+          setOpsNotice(
+            `Test notification delivered (${smtpInfo}${whInfo}). Check Mailpit UI to inspect HTML email.`
+          )
         } else {
           const reason =
             result.smtp?.error || result.webhook?.error || result.reason || 'No channel delivered.'
@@ -1169,16 +1588,15 @@ function App() {
     )
   }
 
-  const headerTitle =
-    activePage === 'custom-dashboards'
-      ? 'CUSTOM DASHBOARDS'
-      : activePage === 'rules'
-      ? 'CORRELATION RULES'
-      : activePage === 'operations'
-      ? 'SYSTEM OPERATIONS'
-      : activePage === 'audit'
-      ? 'SECURITY AUDIT LOGS'
-      : activePage.toUpperCase()
+  const headerTitle = PAGE_TITLES[activePage] || activePage.toUpperCase()
+  const hasActiveLogFilters = Boolean(
+    logSearch.trim() ||
+      logLevel !== 'all' ||
+      logSource !== 'all' ||
+      logAgent !== 'all' ||
+      logEventId.trim() ||
+      logRangePreset !== 'all'
+  )
 
   return (
     <div className="app-layout">
@@ -1196,64 +1614,92 @@ function App() {
             <span className="nav-label">MONITORING</span>
             <button
               className={`nav-item ${activePage === 'dashboard' ? 'active' : ''}`}
+              title="Dashboard"
               onClick={() => setActivePage('dashboard')}
             >
-              <span className="nav-icon">⌂</span> Dashboard
+              <span className="nav-icon">⌂</span>
+              <span className="nav-text">Dashboard</span>
             </button>
             <button
               className={`nav-item ${activePage === 'custom-dashboards' ? 'active' : ''}`}
+              title="Custom Dashboards"
               onClick={() => setActivePage('custom-dashboards')}
             >
-              <span className="nav-icon">◫</span> Custom Dashboards
+              <span className="nav-icon">◫</span>
+              <span className="nav-text">Custom Dashboards</span>
             </button>
             <button
               className={`nav-item ${activePage === 'logs' ? 'active' : ''}`}
+              title="Live Logs"
               onClick={() => setActivePage('logs')}
             >
-              <span className="nav-icon">≡</span> Live Logs
+              <span className="nav-icon">≡</span>
+              <span className="nav-text">Live Logs</span>
             </button>
             <button
               className={`nav-item ${activePage === 'alerts' ? 'active' : ''}`}
+              title="Alerts"
               onClick={() => setActivePage('alerts')}
             >
-              <span className="nav-icon">!</span> Alerts
+              <span className="nav-icon">!</span>
+              <span className="nav-text">Alerts</span>
+              {typeof openAlertsCount === 'number' && openAlertsCount > 0 && (
+                <span className="nav-badge nav-badge-danger">
+                  {openAlertsCount > 99 ? '99+' : openAlertsCount}
+                </span>
+              )}
             </button>
             <button
               className={`nav-item ${activePage === 'rules' ? 'active' : ''}`}
+              title="Rules"
               onClick={() => setActivePage('rules')}
             >
-              <span className="nav-icon">⚙</span> Rules
+              <span className="nav-icon">⚙</span>
+              <span className="nav-text">Rules</span>
             </button>
           </div>
           <div className="nav-section">
             <span className="nav-label">ASSETS</span>
             <button
               className={`nav-item ${activePage === 'agents' ? 'active' : ''}`}
+              title="Agents"
               onClick={() => setActivePage('agents')}
             >
-              <span className="nav-icon">▣</span> Agents
+              <span className="nav-icon">▣</span>
+              <span className="nav-text">Agents</span>
             </button>
             <button
               className={`nav-item ${activePage === 'configuration' ? 'active' : ''}`}
+              title="Configuration"
               onClick={() => setActivePage('configuration')}
             >
-              <span className="nav-icon">◈</span> Configuration
+              <span className="nav-icon">◈</span>
+              <span className="nav-text">Configuration</span>
+              {fimDriftCount > 0 && (
+                <span className="nav-badge nav-badge-warn">
+                  {fimDriftCount > 99 ? '99+' : fimDriftCount}
+                </span>
+              )}
             </button>
           </div>
           <div className="nav-section">
             <span className="nav-label">SYSTEM</span>
             <button
               className={`nav-item ${activePage === 'operations' ? 'active' : ''}`}
+              title="Operations"
               onClick={() => setActivePage('operations')}
             >
-              <span className="nav-icon">⊞</span> Operations
+              <span className="nav-icon">⊞</span>
+              <span className="nav-text">Operations</span>
             </button>
             {userRole === 'admin' && (
               <button
                 className={`nav-item ${activePage === 'audit' ? 'active' : ''}`}
+                title="Audit Logs"
                 onClick={() => setActivePage('audit')}
               >
-                <span className="nav-icon">▤</span> Audit Logs
+                <span className="nav-icon">▤</span>
+                <span className="nav-text">Audit Logs</span>
               </button>
             )}
           </div>
@@ -1269,38 +1715,14 @@ function App() {
           </div>
           <button
             className="logout-button"
+            title="Logout"
             onClick={() => {
               localStorage.removeItem('token')
-              setCurrentUser(null)
-              setUserRole('analyst')
-              setActivePage('dashboard')
-              setSelectedCustomDashboardId(null)
-              setShowSaveDashModal(false)
-              setSelectedItem(null)
-              setSummaryAlert(null)
-              setOpenAlertsCount(null)
-              setAlertsNotice('')
-              setAlertsError('')
-              setAlertSearch('')
-              setAlertStatusFilter('all')
-              setAlertSeverityFilter('all')
-              setAlertAgentFilter('all')
-              setShowRuleModal(false)
-              setRules([])
-              setOpsNotif(null)
-              setOpsScheduler(null)
-              setOpsArchives([])
-              setOpsNotice('')
-              setOpsError('')
-              setAuditLogs([])
-              setAuditError('')
-              setAuditSearch('')
-              setAuditActionFilter('all')
-              setAuditStatusFilter('all')
-              setIsAuthenticated(false)
+              resetAppState()
             }}
           >
-            Logout
+            <span className="logout-icon">⎋</span>
+            <span className="logout-text">Logout</span>
           </button>
         </div>
       </aside>
@@ -1311,8 +1733,8 @@ function App() {
             <h2>{headerTitle}</h2>
             <p>Centralized Security Information and Event Management</p>
           </div>
-          <div className="system-status">
-            <span className="status-dot"></span> System Online
+          <div className={`system-status status-${wsStatus}`} title={`WebSocket: ${wsStatus}`}>
+            <span className="status-dot"></span> {WS_STATUS_LABELS[wsStatus] || 'System Online'}
           </div>
         </header>
 
@@ -1334,8 +1756,11 @@ function App() {
                   onRefresh={() => {
                     fetchDashboard()
                     fetchAgents()
+                    fetchAlerts()
+                    fetchBaselines()
                   }}
                   onSelectAgent={(ag) => {
+                    if (!ag) return
                     const fullAgent = agentsMap[ag.agent_id] || ag
                     setActivePage('agents')
                     setSelectedItem({ type: 'agent', data: fullAgent })
@@ -1364,10 +1789,32 @@ function App() {
                   <h2>Live Logs</h2>
                   <p>
                     Click any row for details · Query syntax: <code>level:error</code>{' '}
-                    <code>source:fim</code> <code>agent:kali</code> <code>event_id:9001</code>
+                    <code>source:&quot;FIM Engine&quot;</code> <code>agent:kali</code>{' '}
+                    <code>event_id:9001</code>
                   </p>
                 </div>
                 <div className="header-actions">
+                  <button
+                    type="button"
+                    className={`btn-stream-toggle ${liveStreamPaused ? 'paused' : ''}`}
+                    onClick={() => {
+                      if (liveStreamPaused) {
+                        setLiveStreamPaused(false)
+                        if (pausedLogCount > 0) {
+                          setPausedLogCount(0)
+                          fetchLogs({ search: logSearch, eventId: logEventId })
+                        }
+                      } else {
+                        setLiveStreamPaused(true)
+                      }
+                    }}
+                  >
+                    {liveStreamPaused
+                      ? pausedLogCount > 0
+                        ? `▶ Resume Live (${pausedLogCount} new)`
+                        : '▶ Resume Live'
+                      : '⏸ Pause Live'}
+                  </button>
                   <button
                     type="button"
                     className="btn-primary-rule"
@@ -1375,17 +1822,29 @@ function App() {
                   >
                     + Save as Dashboard
                   </button>
-                  <button className="btn-refresh" onClick={fetchLogs}>Refresh</button>
-                  <button className="btn-export-csv" onClick={() => exportToCSV(logs)}>Export CSV</button>
+                  <button
+                    type="button"
+                    className="btn-refresh"
+                    onClick={() => fetchLogs({ search: logSearch, eventId: logEventId })}
+                  >
+                    Refresh
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-export-csv"
+                    disabled={logs.length === 0}
+                    onClick={() => exportToCSV(logs, 'sentinelcm_logs')}
+                  >
+                    Export CSV
+                  </button>
                 </div>
               </div>
 
-              <div className="logs-toolbar" style={{ flexWrap: 'wrap', gap: '8px' }}>
+              <div className="logs-toolbar">
                 <input
                   type="text"
-                  placeholder="Query: e.g. level:error source:fim agent:kali event_id:9001 hosts"
+                  placeholder='Query: e.g. level:error source:"FIM Engine" agent:kali event_id:9001 hosts'
                   className="logs-search"
-                  style={{ minWidth: '240px', flex: '1 1 260px' }}
                   value={logSearch}
                   onChange={(e) => setLogSearch(e.target.value)}
                 />
@@ -1424,8 +1883,7 @@ function App() {
                 <input
                   type="number"
                   placeholder="Event ID"
-                  className="logs-filter"
-                  style={{ width: '110px' }}
+                  className="logs-filter logs-filter-sm"
                   value={logEventId}
                   onChange={(e) => setLogEventId(e.target.value)}
                 />
@@ -1471,30 +1929,30 @@ function App() {
                     />
                   </>
                 )}
-                {(logSearch.trim() ||
-                  logLevel !== 'all' ||
-                  logSource !== 'all' ||
-                  logAgent !== 'all' ||
-                  logEventId.trim() ||
-                  logRangePreset !== 'all') && (
+                {hasActiveLogFilters && (
                   <button
                     type="button"
                     className="btn-refresh"
                     onClick={() => {
                       setLogSearch('')
+                      setDebouncedLogSearch('')
                       setLogLevel('all')
                       setLogSource('all')
                       setLogAgent('all')
                       setLogEventId('')
+                      setDebouncedLogEventId('')
                       setLogRangePreset('all')
                       setLogStartTime('')
                       setLogEndTime('')
+                      setPausedLogCount(0)
                     }}
                   >
                     Clear
                   </button>
                 )}
               </div>
+
+              {logsError && <div className="status-banner error-banner">{logsError}</div>}
 
               <div className="logs-panel">
                 <div className="logs-table">
@@ -1512,10 +1970,11 @@ function App() {
                   ) : (
                     logs.map((log, idx) => {
                       const ag = getAgentLabel(log.agent_id)
+                      const lvlKey = String(log.level || 'info').toLowerCase()
                       return (
                         <div
                           className="logs-table-row logs-grid clickable"
-                          key={log._id || idx}
+                          key={getItemId(log) || `${log.timestamp || 'ts'}-${log.agent_id || 'ag'}-${idx}`}
                           onClick={() => setSelectedItem({ type: 'log', data: log })}
                         >
                           <span className="cell-stack">
@@ -1523,7 +1982,7 @@ function App() {
                             <span className="cell-sub">{timeAgo(log.timestamp)}</span>
                           </span>
                           <span>
-                            <strong className={`level-badge level-${(log.level || 'info').toLowerCase()}`}>
+                            <strong className={`level-badge level-${lvlKey}`}>
                               {log.level || 'Info'}
                             </strong>
                           </span>
@@ -1564,10 +2023,12 @@ function App() {
                   </p>
                 </div>
                 <div className="header-actions">
-                  <button className="btn-refresh" onClick={fetchAlerts}>Refresh</button>
+                  <button type="button" className="btn-refresh" onClick={fetchAlerts}>Refresh</button>
                   <button
+                    type="button"
                     className="btn-export-csv"
-                    onClick={() => exportToCSV(filteredAlerts, 'sentinelcm_alerts.csv')}
+                    disabled={filteredAlerts.length === 0}
+                    onClick={() => exportToCSV(filteredAlerts, 'sentinelcm_alerts')}
                   >
                     Export CSV
                   </button>
@@ -1575,6 +2036,7 @@ function App() {
                     <button
                       type="button"
                       className="btn-resolve"
+                      disabled={openAlertsCount === 0}
                       onClick={handleAcknowledgeAllAlerts}
                     >
                       Acknowledge All
@@ -1606,10 +2068,9 @@ function App() {
                   onChange={(e) => setAlertSeverityFilter(e.target.value)}
                 >
                   <option value="all">All Severities</option>
-                  <option value="Critical">Critical</option>
-                  <option value="High">High</option>
-                  <option value="Medium">Medium</option>
-                  <option value="Low">Low</option>
+                  {alertSeverityOptions.map((sev) => (
+                    <option key={sev} value={sev}>{sev}</option>
+                  ))}
                 </select>
                 <select
                   className="logs-filter"
@@ -1649,20 +2110,20 @@ function App() {
                 ) : (
                   filteredAlerts.map((alert, idx) => {
                     const sevRaw = String(alert.severity || alert.level || 'Warning')
-                    const isHigh = ['error', 'critical', 'high'].includes(sevRaw.toLowerCase())
+                    const sevCls = getSeverityClass(sevRaw)
                     const ag = getAgentLabel(alert.agent_id)
-                    const hasId = Boolean(alert._id || alert.id)
+                    const alertId = getItemId(alert)
                     return (
                       <div
-                        key={alert._id || idx}
-                        className={`card alert-card ${isHigh ? 'high-severity' : 'medium-severity'} ${
+                        key={alertId || `${alert.timestamp || 'ts'}-${alert.agent_id || 'ag'}-${idx}`}
+                        className={`card alert-card ${sevCls}-severity ${
                           alert.acknowledged ? 'is-resolved' : ''
                         }`}
                         onClick={() => setSelectedItem({ type: 'alert', data: alert })}
                       >
                         <div className="alert-header">
                           <div className="alert-tags">
-                            <span className={`severity-tag ${isHigh ? 'high' : 'medium'}`}>
+                            <span className={`severity-tag ${sevCls}`}>
                               {sevRaw}
                             </span>
                             {alert.alert_type === 'Correlation Alert' && (
@@ -1698,7 +2159,7 @@ function App() {
                         <h4 className="alert-title-text">{alert.title || alert.log_name}</h4>
                         <p className="alert-msg-text">{alert.message}</p>
 
-                        {hasId && (
+                        {alertId && (
                           <div className="alert-card-actions">
                             <button
                               type="button"
@@ -1744,9 +2205,10 @@ function App() {
                   </p>
                 </div>
                 <div className="header-actions">
-                  <button className="btn-refresh" onClick={fetchRules}>Refresh</button>
+                  <button type="button" className="btn-refresh" onClick={fetchRules}>Refresh</button>
                   {userRole === 'admin' && (
                     <button
+                      type="button"
                       className="btn-primary-rule"
                       onClick={() => {
                         setRuleFormError('')
@@ -1760,32 +2222,64 @@ function App() {
                 </div>
               </div>
 
+              <div className="logs-toolbar">
+                <input
+                  type="text"
+                  placeholder="Search rules by name, MITRE ID, source, or keyword..."
+                  className="logs-search"
+                  value={ruleSearch}
+                  onChange={(e) => setRuleSearch(e.target.value)}
+                />
+                <select
+                  className="logs-filter"
+                  value={ruleStatusFilter}
+                  onChange={(e) => setRuleStatusFilter(e.target.value)}
+                >
+                  <option value="all">All Rules ({rules.length})</option>
+                  <option value="enabled">Enabled Only</option>
+                  <option value="disabled">Disabled Only</option>
+                </select>
+                {(ruleSearch.trim() || ruleStatusFilter !== 'all') && (
+                  <button
+                    type="button"
+                    className="btn-refresh"
+                    onClick={() => {
+                      setRuleSearch('')
+                      setRuleStatusFilter('all')
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
               {userRole !== 'admin' && (
                 <div className="status-banner">
                   Read-only access — Admin role is required to create, toggle, or delete correlation rules.
                 </div>
               )}
-              {rulesNotice && <div className="status-banner">{rulesNotice}</div>}
+              {rulesNotice && <div className="status-banner ops-notice-ok">{rulesNotice}</div>}
               {rulesError && <div className="status-banner error-banner">{rulesError}</div>}
 
               {rulesLoading ? (
                 <div className="logs-panel logs-empty"><strong>Loading correlation rules...</strong></div>
               ) : rules.length === 0 ? (
                 <div className="logs-panel logs-empty">No correlation rules configured yet.</div>
+              ) : filteredRules.length === 0 ? (
+                <div className="logs-panel logs-empty">No rules match your current filters.</div>
               ) : (
                 <div className="rules-list">
-                  {rules.map((rule) => {
-                    const sevLower = String(rule.severity || 'High').toLowerCase()
-                    const isHigh = ['critical', 'high'].includes(sevLower)
+                  {filteredRules.map((rule) => {
+                    const sevCls = getSeverityClass(rule.severity || 'High')
                     return (
                       <div
-                        key={rule._id}
+                        key={getItemId(rule) || rule.name}
                         className={`rule-card clickable ${rule.enabled ? '' : 'rule-disabled'}`}
                         onClick={() => setSelectedItem({ type: 'rule', data: rule })}
                       >
                         <div className="rule-card-top">
                           <div className="alert-tags">
-                            <span className={`severity-tag ${isHigh ? 'high' : 'medium'}`}>
+                            <span className={`severity-tag ${sevCls}`}>
                               {rule.severity}
                             </span>
                             <span className={`rule-state-pill ${rule.enabled ? 'on' : 'off'}`}>
@@ -1803,12 +2297,14 @@ function App() {
                           {userRole === 'admin' && (
                             <div className="rule-actions">
                               <button
+                                type="button"
                                 className={`btn-toggle-rule ${rule.enabled ? 'disable' : 'enable'}`}
                                 onClick={(e) => handleToggleRule(e, rule)}
                               >
                                 {rule.enabled ? 'Disable' : 'Enable'}
                               </button>
                               <button
+                                type="button"
                                 className="btn-delete-rule"
                                 onClick={(e) => handleDeleteRule(e, rule)}
                               >
@@ -1853,13 +2349,55 @@ function App() {
 
           {activePage === 'agents' && (
             <section className="logs-page">
-              <div className="page-header">
+              <div className="page-header logs-header-flex">
                 <div>
                   <h2>Monitored Agents</h2>
                   <p>Hover any Threat Score badge for breakdown, or click a row for full endpoint details</p>
                 </div>
-                <button className="btn-refresh" onClick={fetchAgents}>Refresh</button>
+                <div className="header-actions">
+                  <button type="button" className="btn-refresh" onClick={fetchAgents}>Refresh</button>
+                  <button
+                    type="button"
+                    className="btn-export-csv"
+                    disabled={filteredAgents.length === 0}
+                    onClick={() => exportToCSV(filteredAgents, 'sentinelcm_agents')}
+                  >
+                    Export CSV
+                  </button>
+                </div>
               </div>
+
+              <div className="logs-toolbar">
+                <input
+                  type="text"
+                  placeholder="Search agents by hostname, ID, IP, or OS..."
+                  className="logs-search"
+                  value={agentSearch}
+                  onChange={(e) => setAgentSearch(e.target.value)}
+                />
+                <select
+                  className="logs-filter"
+                  value={agentStatusFilter}
+                  onChange={(e) => setAgentStatusFilter(e.target.value)}
+                >
+                  <option value="all">All Status ({agents.length})</option>
+                  <option value="online">Online Only</option>
+                  <option value="offline">Offline Only</option>
+                </select>
+                {(agentSearch.trim() || agentStatusFilter !== 'all') && (
+                  <button
+                    type="button"
+                    className="btn-refresh"
+                    onClick={() => {
+                      setAgentSearch('')
+                      setAgentStatusFilter('all')
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
               <div className="logs-panel">
                 <div className="logs-table">
                   <div className="logs-table-header agents-table-grid-scored">
@@ -1873,13 +2411,15 @@ function App() {
                   </div>
                   {agents.length === 0 ? (
                     <div className="logs-empty">No agents registered yet.</div>
+                  ) : filteredAgents.length === 0 ? (
+                    <div className="logs-empty">No agents match your current filters.</div>
                   ) : (
-                    agents.map((ag, idx) => {
+                    filteredAgents.map((ag, idx) => {
                       const isOnline = (ag.status || '').toLowerCase() === 'online'
                       return (
                         <div
                           className="logs-table-row agents-table-grid-scored clickable"
-                          key={ag._id || idx}
+                          key={getItemId(ag) || ag.agent_id || idx}
                           onClick={() => setSelectedItem({ type: 'agent', data: ag })}
                         >
                           <span className="log-agent" title={ag.agent_id}>
@@ -1917,14 +2457,59 @@ function App() {
 
           {activePage === 'configuration' && (
             <section className="logs-page">
-              <div className="page-header">
+              <div className="page-header logs-header-flex">
                 <div>
                   <h2>Configuration Integrity (FIM)</h2>
                   <p>Click any file row to inspect full path, agent, and SHA-256 baseline hash</p>
                 </div>
-                <button className="btn-refresh" onClick={fetchBaselines}>Refresh</button>
+                <div className="header-actions">
+                  <button type="button" className="btn-refresh" onClick={fetchBaselines}>Refresh</button>
+                  <button
+                    type="button"
+                    className="btn-export-csv"
+                    disabled={filteredBaselines.length === 0}
+                    onClick={() => exportToCSV(filteredBaselines, 'sentinelcm_fim_baselines')}
+                  >
+                    Export CSV
+                  </button>
+                </div>
               </div>
-              {statusNotice && <div className="status-banner">{statusNotice}</div>}
+
+              <div className="logs-toolbar">
+                <input
+                  type="text"
+                  placeholder="Search by file path, agent, or SHA-256 hash..."
+                  className="logs-search"
+                  value={fimSearch}
+                  onChange={(e) => setFimSearch(e.target.value)}
+                />
+                <select
+                  className="logs-filter"
+                  value={fimStatusFilter}
+                  onChange={(e) => setFimStatusFilter(e.target.value)}
+                >
+                  <option value="all">All Status ({baselines.length})</option>
+                  <option value="drifted">Drift Detected ({fimDriftCount})</option>
+                  <option value="restore_required">Restore Queued</option>
+                  <option value="synced">In Sync</option>
+                </select>
+                {(fimSearch.trim() || fimStatusFilter !== 'all') && (
+                  <button
+                    type="button"
+                    className="btn-refresh"
+                    onClick={() => {
+                      setFimSearch('')
+                      setFimStatusFilter('all')
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              {statusNotice && <div className="status-banner ops-notice-ok">{statusNotice}</div>}
+              {statusError && <div className="status-banner error-banner">{statusError}</div>}
+
               <div className="logs-panel">
                 <div className="logs-table">
                   <div className="logs-table-header baselines-table-grid">
@@ -1937,15 +2522,18 @@ function App() {
                   </div>
                   {baselines.length === 0 ? (
                     <div className="logs-empty">No FIM baselines reported yet.</div>
+                  ) : filteredBaselines.length === 0 ? (
+                    <div className="logs-empty">No baselines match your current filters.</div>
                   ) : (
-                    baselines.map((base, idx) => {
+                    filteredBaselines.map((base, idx) => {
                       const badge = getFimStatusBadge(base)
                       const filePath = base.file_path || base.filename || 'config.json'
                       const ag = getAgentLabel(base.agent_id)
+                      const key = `${base.agent_id}::${filePath}`
                       return (
                         <div
                           className="logs-table-row baselines-table-grid clickable"
-                          key={base._id || idx}
+                          key={getItemId(base) || key || idx}
                           onClick={() => setSelectedItem({ type: 'fim', data: base })}
                         >
                           <span className="cell-stack">
@@ -1978,10 +2566,12 @@ function App() {
                           <span>
                             {badge.isDrifted && userRole === 'admin' ? (
                               <button
+                                type="button"
                                 className="btn-resolve"
+                                disabled={restoringKey === key}
                                 onClick={(e) => handleRestore(e, base.agent_id, filePath)}
                               >
-                                Restore
+                                {restoringKey === key ? 'Queuing...' : 'Restore'}
                               </button>
                             ) : (
                               <span>—</span>
@@ -2004,7 +2594,7 @@ function App() {
                   <p>Manage provider-agnostic SMTP/Webhook alerting and automated .json.gz log archiving</p>
                 </div>
                 <div className="header-actions">
-                  <button className="btn-refresh" onClick={fetchOperations}>Refresh</button>
+                  <button type="button" className="btn-refresh" onClick={fetchOperations}>Refresh</button>
                   <a
                     className="btn-mailpit"
                     href={MAILPIT_URL}
@@ -2085,6 +2675,7 @@ function App() {
                       {userRole === 'admin' && (
                         <div className="ops-card-actions">
                           <button
+                            type="button"
                             className="btn-primary-rule"
                             disabled={opsTesting}
                             onClick={handleTestNotification}
@@ -2154,6 +2745,7 @@ function App() {
                             </label>
                           </div>
                           <button
+                            type="button"
                             className="btn-export-csv"
                             disabled={opsArchiving}
                             onClick={handleRunArchive}
@@ -2204,6 +2796,7 @@ function App() {
                               <span>
                                 {userRole === 'admin' ? (
                                   <button
+                                    type="button"
                                     className="btn-resolve"
                                     disabled={opsDownloading === arch.filename}
                                     onClick={() => handleDownloadArchive(arch.filename)}
@@ -2235,10 +2828,12 @@ function App() {
                   </p>
                 </div>
                 <div className="header-actions">
-                  <button className="btn-refresh" onClick={fetchAuditLogs}>Refresh</button>
+                  <button type="button" className="btn-refresh" onClick={fetchAuditLogs}>Refresh</button>
                   <button
+                    type="button"
                     className="btn-export-csv"
-                    onClick={() => exportToCSV(filteredAuditLogs, 'sentinelcm_audit_logs.csv')}
+                    disabled={filteredAuditLogs.length === 0}
+                    onClick={() => exportToCSV(filteredAuditLogs, 'sentinelcm_audit_logs')}
                   >
                     Export CSV
                   </button>
@@ -2272,13 +2867,26 @@ function App() {
                   <option value="SUCCESS">SUCCESS</option>
                   <option value="FAILED">FAILED</option>
                 </select>
+                {hasActiveAuditFilters && (
+                  <button
+                    type="button"
+                    className="btn-refresh"
+                    onClick={() => {
+                      setAuditSearch('')
+                      setAuditActionFilter('all')
+                      setAuditStatusFilter('all')
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
               </div>
 
               {auditError && <div className="status-banner error-banner">{auditError}</div>}
 
-              <div className="logs-panel" style={{ overflowX: 'auto' }}>
+              <div className="logs-panel">
                 <div className="logs-table">
-                  <div className="logs-table-header" style={AUDIT_GRID_STYLE}>
+                  <div className="logs-table-header audit-table-grid">
                     <span>Timestamp (PKT)</span>
                     <span>User</span>
                     <span>Action</span>
@@ -2298,9 +2906,8 @@ function App() {
                       const isOk = String(entry.status || '').toUpperCase() === 'SUCCESS'
                       return (
                         <div
-                          className="logs-table-row clickable"
-                          style={AUDIT_GRID_STYLE}
-                          key={entry._id || idx}
+                          className="logs-table-row audit-table-grid clickable"
+                          key={getItemId(entry) || `${entry.timestamp || 'ts'}-${entry.user || 'u'}-${idx}`}
                           onClick={() => setSelectedItem({ type: 'audit', data: entry })}
                         >
                           <span className="cell-stack">
@@ -2370,11 +2977,23 @@ function App() {
 
       {/* Create Correlation Rule Modal (Admin Only) */}
       {showRuleModal && (
-        <div className="modal-overlay" onClick={() => setShowRuleModal(false)}>
+        <div
+          className="modal-overlay"
+          onClick={() => {
+            if (!ruleSubmitting) setShowRuleModal(false)
+          }}
+        >
           <div className="modal-card rule-modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <h3>Create Custom Correlation Rule</h3>
-              <button className="modal-close" onClick={() => setShowRuleModal(false)}>×</button>
+              <button
+                type="button"
+                className="modal-close"
+                disabled={ruleSubmitting}
+                onClick={() => setShowRuleModal(false)}
+              >
+                ×
+              </button>
             </div>
             <form className="modal-body rule-form" onSubmit={handleCreateRule}>
               {ruleFormError && <div className="status-banner error-banner">{ruleFormError}</div>}
@@ -2539,6 +3158,7 @@ function App() {
                 <button
                   type="button"
                   className="btn-refresh"
+                  disabled={ruleSubmitting}
                   onClick={() => setShowRuleModal(false)}
                 >
                   Cancel
@@ -2569,7 +3189,7 @@ function App() {
                 {selectedItem.type === 'rule' && 'Correlation Rule Details'}
                 {selectedItem.type === 'audit' && 'Security Audit Log Details'}
               </h3>
-              <button className="modal-close" onClick={() => setSelectedItem(null)}>×</button>
+              <button type="button" className="modal-close" onClick={() => setSelectedItem(null)}>×</button>
             </div>
             <div className="modal-body">
               <div className="detail-grid">
@@ -2580,6 +3200,38 @@ function App() {
                       {getAgentLabel(selectedItem.data.agent_id).name} ({selectedItem.data.agent_id || 'N/A'})
                     </span>
                   </div>
+                )}
+                {selectedItem.type === 'rule' && (
+                  <>
+                    <div className="detail-field">
+                      <label>Rule Name</label>
+                      <span>{selectedItem.data.name || 'N/A'}</span>
+                    </div>
+                    <div className="detail-field">
+                      <label>State / Scope</label>
+                      <span>
+                        {selectedItem.data.enabled ? 'ENABLED' : 'DISABLED'} ·{' '}
+                        {selectedItem.data.is_builtin ? 'Built-in' : 'Custom'} ·{' '}
+                        {selectedItem.data.group_by_agent ? 'Per-Agent' : 'Global'}
+                      </span>
+                    </div>
+                    <div className="detail-field">
+                      <label>Threshold &amp; Window</label>
+                      <span>
+                        {selectedItem.data.threshold} event(s) / {selectedItem.data.window_seconds}s · Cooldown{' '}
+                        {selectedItem.data.cooldown_seconds}s
+                      </span>
+                    </div>
+                    <div className="detail-field">
+                      <label>Triggers</label>
+                      <span>
+                        {selectedItem.data.trigger_count || 0} time(s)
+                        {selectedItem.data.last_triggered
+                          ? ` · Last: ${formatPST(selectedItem.data.last_triggered)}`
+                          : ' · Never'}
+                      </span>
+                    </div>
+                  </>
                 )}
                 {selectedItem.type === 'audit' && (
                   <>
@@ -2653,7 +3305,8 @@ function App() {
                   <div className="detail-field">
                     <label>Repeated Count</label>
                     <span>
-                      {selectedItem.data.repeat_count}x (Last seen: {formatPST(selectedItem.data.last_seen || selectedItem.data.timestamp)})
+                      {selectedItem.data.repeat_count}x (Last seen:{' '}
+                      {formatPST(selectedItem.data.last_seen || selectedItem.data.timestamp)})
                     </span>
                   </div>
                 )}
@@ -2666,7 +3319,7 @@ function App() {
                 {selectedItem.data.ip_address && (
                   <div className="detail-field">
                     <label>IP Address</label>
-                    <span>{selectedItem.data.ip_address}</span>
+                    <span className="mono-break">{selectedItem.data.ip_address}</span>
                   </div>
                 )}
                 {selectedItem.data.os && (
@@ -2675,25 +3328,88 @@ function App() {
                     <span>{selectedItem.data.os}</span>
                   </div>
                 )}
-                {selectedItem.data.file_path && (
+                {(selectedItem.data.file_path || selectedItem.data.filename) && (
                   <div className="detail-field">
                     <label>File Path</label>
-                    <span>{selectedItem.data.file_path}</span>
+                    <span className="mono-break">
+                      {selectedItem.data.file_path || selectedItem.data.filename}
+                    </span>
+                  </div>
+                )}
+                {selectedItem.type === 'fim' && selectedItem.data.version && (
+                  <div className="detail-field">
+                    <label>Baseline Version</label>
+                    <span>v{selectedItem.data.version}</span>
                   </div>
                 )}
                 {selectedItem.data.hash && (
                   <div className="detail-field">
                     <label>Current SHA-256</label>
-                    <span>{selectedItem.data.hash}</span>
+                    <span className="mono-break">{selectedItem.data.hash}</span>
                   </div>
                 )}
                 {selectedItem.data.baseline_hash && (
                   <div className="detail-field">
                     <label>Baseline SHA-256</label>
-                    <span>{selectedItem.data.baseline_hash}</span>
+                    <span className="mono-break">{selectedItem.data.baseline_hash}</span>
                   </div>
                 )}
               </div>
+
+              {selectedItem.type === 'rule' && (
+                <div>
+                  <span className="detail-section-label">Match Condition</span>
+                  <div className="detail-message-box">
+                    <code className="rule-condition">{describeRuleConditions(selectedItem.data)}</code>
+                    {selectedItem.data.description ? `\n\n${selectedItem.data.description}` : ''}
+                  </div>
+                </div>
+              )}
+
+              {selectedItem.type === 'rule' && userRole === 'admin' && (
+                <div className="detail-modal-toolbar">
+                  <button
+                    type="button"
+                    className={`btn-toggle-rule ${selectedItem.data.enabled ? 'disable' : 'enable'}`}
+                    onClick={(e) => handleToggleRule(e, selectedItem.data)}
+                  >
+                    {selectedItem.data.enabled ? 'Disable Rule' : 'Enable Rule'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-delete-rule"
+                    onClick={(e) => handleDeleteRule(e, selectedItem.data)}
+                  >
+                    Delete Rule
+                  </button>
+                </div>
+              )}
+
+              {selectedItem.type === 'fim' &&
+                userRole === 'admin' &&
+                getFimStatusBadge(selectedItem.data).isDrifted && (
+                  <div className="detail-modal-toolbar">
+                    <button
+                      type="button"
+                      className="btn-resolve"
+                      disabled={
+                        restoringKey ===
+                        `${selectedItem.data.agent_id}::${
+                          selectedItem.data.file_path || selectedItem.data.filename || 'config.json'
+                        }`
+                      }
+                      onClick={(e) =>
+                        handleRestore(
+                          e,
+                          selectedItem.data.agent_id,
+                          selectedItem.data.file_path || selectedItem.data.filename || 'config.json'
+                        )
+                      }
+                    >
+                      Restore Baseline File
+                    </button>
+                  </div>
+                )}
 
               {selectedItem.type === 'agent' && (
                 <div className="detail-breakdown-box">
@@ -2726,7 +3442,7 @@ function App() {
                 </div>
               )}
 
-              {selectedItem.type === 'alert' && (selectedItem.data._id || selectedItem.data.id) && (
+              {selectedItem.type === 'alert' && getItemId(selectedItem.data) && (
                 <div className="detail-modal-toolbar">
                   <button
                     type="button"
@@ -2762,7 +3478,16 @@ function App() {
               )}
 
               <div>
-                <span className="detail-section-label">Raw Record (JSON)</span>
+                <div className="detail-section-head">
+                  <span className="detail-section-label">Raw Record (JSON)</span>
+                  <button
+                    type="button"
+                    className={`btn-copy-json ${copiedJson ? 'copied' : ''}`}
+                    onClick={() => handleCopyJson(selectedItem.data)}
+                  >
+                    {copiedJson ? '✓ Copied' : 'Copy JSON'}
+                  </button>
+                </div>
                 <pre className="raw-json">{JSON.stringify(selectedItem.data, null, 2)}</pre>
               </div>
             </div>
@@ -2776,7 +3501,10 @@ function App() {
           alert={summaryAlert}
           apiFetch={apiFetch}
           apiUrl={API_URL}
-          onClose={() => setSummaryAlert(null)}
+          onClose={() => {
+            setSummaryAlert(null)
+            fetchAlerts()
+          }}
         />
       )}
     </div>
