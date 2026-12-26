@@ -384,4 +384,6 @@ journalctl -u sentinel-agent -f                # Follow live agent logs
 - Distribute `SentinelCMAgent.exe` through [GitHub Releases](https://github.com/imuneebulhassan13/SentinelCM/releases) rather than committing binaries to Git.
 
 ## License
-Academic Final Year Project — intended for educational use and authorized security monitoring only.
+This project is licensed under the **PolyForm Strict License 1.0.0** (see `LICENSE.md`).
+- **Allowed:** Free personal, educational, research, and other non-commercial use.
+- **Not Allowed:** Redistribution, modification/derivative works, or commercial use without explicit written permission from the author.
