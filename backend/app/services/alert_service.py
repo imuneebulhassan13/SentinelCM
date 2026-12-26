@@ -91,13 +91,14 @@ async def create_alert_from_log(log):
     now_iso = utc_iso(now_dt)
     dedup_key = _build_dedup_key(agent_id, source, severity, event_id, message)
 
-    # 3. Cooldown deduplication: roll up repeat occurrences into the existing open alert
+    # 3. Cooldown deduplication: roll up repeat occurrences into the existing open/investigating alert
     if ALERT_DEDUP_WINDOW_SECONDS > 0:
         cutoff_iso = utc_iso(now_dt - timedelta(seconds=ALERT_DEDUP_WINDOW_SECONDS))
         existing = await alerts.find_one_and_update(
             {
                 "dedup_key": dedup_key,
                 "acknowledged": {"$ne": True},
+                "status": {"$nin": ["resolved", "false_positive"]},
                 "last_seen": {"$gte": cutoff_iso},
             },
             {
@@ -125,6 +126,10 @@ async def create_alert_from_log(log):
         "dedup_key": dedup_key,
         "repeat_count": 1,
         "acknowledged": False,
+        "status": "open",
+        "assigned_to": None,
+        "resolution_note": None,
+        "triage_history": [],
     }
 
     inserted = await alerts.insert_one(alert)
@@ -142,6 +147,10 @@ async def create_alert_from_log(log):
         "last_seen": now_iso,
         "repeat_count": 1,
         "acknowledged": False,
+        "status": "open",
+        "assigned_to": None,
+        "resolution_note": None,
+        "triage_history": [],
     }
 
     try:

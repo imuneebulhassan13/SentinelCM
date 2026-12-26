@@ -17,6 +17,17 @@ FIM_DRIFT_WEIGHT = 20.0
 MAX_FIM_DRIFT_POINTS = 40.0
 MULTI_STAGE_BONUS = 10.0
 MAX_RECENT_FOR_SCORING = 200  # Even at 0.25 decay & Low(2.0), 200 docs exceed MAX_ALERT_POINTS (75)
+CLOSED_ALERT_STATUSES = ["resolved", "false_positive"]
+
+
+def _build_open_alert_match(extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    query: Dict[str, Any] = {
+        "acknowledged": {"$ne": True},
+        "status": {"$nin": CLOSED_ALERT_STATUSES},
+    }
+    if extra:
+        query.update(extra)
+    return query
 
 
 def _parse_utc_datetime(val: Any) -> Optional[datetime]:
@@ -113,12 +124,13 @@ async def compute_fleet_threat_scores(agent_ids: Optional[List[str]] = None) -> 
             },
         }
 
-    alert_match: Dict[str, Any] = {"acknowledged": {"$ne": True}}
+    alert_match = _build_open_alert_match(
+        {"agent_id": {"$in": agent_ids}} if agent_ids is not None else None
+    )
     fim_query: Dict[str, Any] = {
         "$or": [{"drift": True}, {"status": "Drift Detected"}]
     }
     if agent_ids is not None:
-        alert_match["agent_id"] = {"$in": agent_ids}
         fim_query["agent_id"] = {"$in": agent_ids}
 
     # Exact counts & MITRE sets with zero truncation cap (safe for mixed timestamp formats)
@@ -200,12 +212,11 @@ async def compute_fleet_threat_scores(agent_ids: Optional[List[str]] = None) -> 
         raw_alert_pts = 0.0
         if open_count > 0:
             if aid == "unknown":
-                recent_filter: Dict[str, Any] = {
-                    "acknowledged": {"$ne": True},
-                    "$or": [{"agent_id": None}, {"agent_id": ""}, {"agent_id": "unknown"}],
-                }
+                recent_filter = _build_open_alert_match(
+                    {"$or": [{"agent_id": None}, {"agent_id": ""}, {"agent_id": "unknown"}]}
+                )
             else:
-                recent_filter = {"agent_id": aid, "acknowledged": {"$ne": True}}
+                recent_filter = _build_open_alert_match({"agent_id": aid})
 
             # Sort by monotonic ObjectId so newest alerts always score first regardless of timestamp type
             recent_docs = (
